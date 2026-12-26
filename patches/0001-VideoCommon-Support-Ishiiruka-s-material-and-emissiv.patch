@@ -1,0 +1,1000 @@
+From 6b17c0d21977f769bc78ffd39e943a073acfe4ef Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 20:04:48 +0000
+Subject: [PATCH] VideoCommon: Support Ishiiruka's material and emissive maps
+
+Texture packs made for Ishiiruka can have companion files next to a
+custom texture: "<name>.mat" (or ".nrm") with a tangent space normal
+and how polished the surface is, and "<name>.lum" with light that the
+surface gives off. Load them as extra layers of the texture, use the
+normal for per-pixel lighting and add highlights and emissive light.
+
+Off by default. When it is off, generated shaders are unchanged.
+Needs specialized shaders, and is not available with stereoscopic 3D.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPruPu2qHKVnQtM1Ku4
+---
+ Source/Core/Core/Config/GraphicsSettings.cpp  |   5 +
+ Source/Core/Core/Config/GraphicsSettings.h    |   3 +
+ .../Config/Graphics/AdvancedWidget.cpp        |  13 +
+ .../Config/Graphics/AdvancedWidget.h          |   1 +
+ .../VideoCommon/Assets/CustomTextureData.h    |   4 +
+ .../Assets/DirectFilesystemAssetLibrary.cpp   |   5 +
+ .../VideoCommon/Assets/TextureAssetUtils.cpp  |  43 ++-
+ .../VideoCommon/Assets/TextureAssetUtils.h    |   6 +
+ Source/Core/VideoCommon/CMakeLists.txt        |   2 +
+ Source/Core/VideoCommon/ConstantManager.h     |   5 +
+ Source/Core/VideoCommon/HiresTextures.cpp     |  15 +-
+ Source/Core/VideoCommon/MaterialMaps.cpp      | 286 ++++++++++++++++++
+ Source/Core/VideoCommon/MaterialMaps.h        |  48 +++
+ Source/Core/VideoCommon/PixelShaderGen.cpp    |  17 +-
+ .../Core/VideoCommon/PixelShaderManager.cpp   |  18 ++
+ Source/Core/VideoCommon/PixelShaderManager.h  |   1 +
+ Source/Core/VideoCommon/ShaderGenCommon.cpp   |   1 +
+ Source/Core/VideoCommon/ShaderGenCommon.h     |   1 +
+ Source/Core/VideoCommon/TextureCacheBase.cpp  |  40 ++-
+ Source/Core/VideoCommon/TextureCacheBase.h    |   4 +
+ Source/Core/VideoCommon/VideoConfig.cpp       |   8 +
+ Source/Core/VideoCommon/VideoConfig.h         |   8 +
+ 22 files changed, 517 insertions(+), 17 deletions(-)
+ create mode 100644 Source/Core/VideoCommon/MaterialMaps.cpp
+ create mode 100644 Source/Core/VideoCommon/MaterialMaps.h
+
+diff --git a/Source/Core/Core/Config/GraphicsSettings.cpp b/Source/Core/Core/Config/GraphicsSettings.cpp
+index 497adf004a..792c6fc97c 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.cpp
++++ b/Source/Core/Core/Config/GraphicsSettings.cpp
+@@ -68,6 +68,11 @@ const Info<int> GFX_TEXTURE_PNG_COMPRESSION_LEVEL{
+     {System::GFX, "Settings", "TexturePNGCompressionLevel"}, 6};
+ const Info<bool> GFX_HIRES_TEXTURES{{System::GFX, "Settings", "HiresTextures"}, false};
+ const Info<bool> GFX_CACHE_HIRES_TEXTURES{{System::GFX, "Settings", "CacheHiresTextures"}, false};
++const Info<bool> GFX_HIRES_MATERIAL_MAPS{{System::GFX, "Settings", "HiresMaterialMaps"}, false};
++const Info<bool> GFX_HIRES_MATERIAL_MAPS_FLIP_Y{
++    {System::GFX, "Settings", "HiresMaterialMapsFlipY"}, false};
++const Info<int> GFX_HIRES_MATERIAL_MAPS_SPECULAR{
++    {System::GFX, "Settings", "HiresMaterialMapsSpecular"}, 100};
+ const Info<bool> GFX_DUMP_EFB_TARGET{{System::GFX, "Settings", "DumpEFBTarget"}, false};
+ const Info<bool> GFX_DUMP_XFB_TARGET{{System::GFX, "Settings", "DumpXFBTarget"}, false};
+ const Info<bool> GFX_DUMP_FRAMES_AS_IMAGES{{System::GFX, "Settings", "DumpFramesAsImages"}, false};
+diff --git a/Source/Core/Core/Config/GraphicsSettings.h b/Source/Core/Core/Config/GraphicsSettings.h
+index ecb6cb535e..5e5502c446 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.h
++++ b/Source/Core/Core/Config/GraphicsSettings.h
+@@ -68,6 +68,9 @@ extern const Info<bool> GFX_DUMP_BASE_TEXTURES;
+ extern const Info<int> GFX_TEXTURE_PNG_COMPRESSION_LEVEL;
+ extern const Info<bool> GFX_HIRES_TEXTURES;
+ extern const Info<bool> GFX_CACHE_HIRES_TEXTURES;
++extern const Info<bool> GFX_HIRES_MATERIAL_MAPS;
++extern const Info<bool> GFX_HIRES_MATERIAL_MAPS_FLIP_Y;
++extern const Info<int> GFX_HIRES_MATERIAL_MAPS_SPECULAR;
+ extern const Info<bool> GFX_DUMP_EFB_TARGET;
+ extern const Info<bool> GFX_DUMP_XFB_TARGET;
+ extern const Info<bool> GFX_DUMP_FRAMES_AS_IMAGES;
+diff --git a/Source/Core/DolphinQt/Config/Graphics/AdvancedWidget.cpp b/Source/Core/DolphinQt/Config/Graphics/AdvancedWidget.cpp
+index 83d9ac6aec..dee658b282 100644
+--- a/Source/Core/DolphinQt/Config/Graphics/AdvancedWidget.cpp
++++ b/Source/Core/DolphinQt/Config/Graphics/AdvancedWidget.cpp
+@@ -76,6 +76,9 @@ void AdvancedWidget::CreateWidgets()
+   m_prefetch_custom_textures = new ConfigBool(tr("Prefetch Custom Textures"),
+                                               Config::GFX_CACHE_HIRES_TEXTURES, m_game_layer);
+   m_prefetch_custom_textures->setEnabled(m_load_custom_textures->isChecked());
++  m_material_maps = new ConfigBool(tr("Load Material Maps"), Config::GFX_HIRES_MATERIAL_MAPS,
++                                   m_game_layer);
++  m_material_maps->setEnabled(m_load_custom_textures->isChecked());
+   m_dump_efb_target = new ConfigBool(tr("Dump EFB Target"), Config::GFX_DUMP_EFB_TARGET);
+   m_dump_xfb_target = new ConfigBool(tr("Dump XFB Target"), Config::GFX_DUMP_XFB_TARGET);
+ 
+@@ -100,6 +103,8 @@ void AdvancedWidget::CreateWidgets()
+   utility_layout->addWidget(m_dump_efb_target, 2, 0);
+   utility_layout->addWidget(m_dump_xfb_target, 2, 1);
+ 
++  utility_layout->addWidget(m_material_maps, 3, 0);
++
+   // Texture dumping
+   auto* texture_dump_box = new QGroupBox(tr("Texture Dumping"));
+   auto* texture_dump_layout = new QGridLayout();
+@@ -245,6 +250,8 @@ void AdvancedWidget::ConnectWidgets()
+ {
+   connect(m_load_custom_textures, &QCheckBox::toggled, this,
+           [this](bool checked) { m_prefetch_custom_textures->setEnabled(checked); });
++  connect(m_load_custom_textures, &QCheckBox::toggled, this,
++          [this](bool checked) { m_material_maps->setEnabled(checked); });
+   connect(m_dump_textures, &QCheckBox::toggled, this, [this](bool checked) {
+     m_dump_mip_textures->setEnabled(checked);
+     m_dump_base_textures->setEnabled(checked);
+@@ -312,6 +319,11 @@ void AdvancedWidget::AddDescriptions()
+       "Caches custom textures to system RAM on startup.<br><br>This can require exponentially "
+       "more RAM but fixes possible stuttering.<br><br><dolphin_emphasis>If unsure, leave this "
+       "unchecked.</dolphin_emphasis>");
++  static const char TR_MATERIAL_MAPS_DESCRIPTION[] = QT_TR_NOOP(
++      "Loads the material maps of texture packs made for Ishiiruka-Dolphin, which add surface "
++      "relief, highlights and glow to custom textures.<br><br>Turns on per-pixel lighting. Has no "
++      "effect with Exclusive Ubershaders or stereoscopic 3D.<br><br><dolphin_emphasis>If unsure, "
++      "leave this unchecked.</dolphin_emphasis>");
+   static const char TR_DUMP_EFB_DESCRIPTION[] =
+       QT_TR_NOOP("Dumps the contents of EFB copies to User/Dump/Textures/.<br><br>"
+                  "<dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
+@@ -442,6 +454,7 @@ void AdvancedWidget::AddDescriptions()
+   m_dump_base_textures->SetDescription(tr(TR_DUMP_BASE_TEXTURE_DESCRIPTION));
+   m_load_custom_textures->SetDescription(tr(TR_LOAD_CUSTOM_TEXTURE_DESCRIPTION));
+   m_prefetch_custom_textures->SetDescription(tr(TR_CACHE_CUSTOM_TEXTURE_DESCRIPTION));
++  m_material_maps->SetDescription(tr(TR_MATERIAL_MAPS_DESCRIPTION));
+   m_dump_efb_target->SetDescription(tr(TR_DUMP_EFB_DESCRIPTION));
+   m_dump_xfb_target->SetDescription(tr(TR_DUMP_XFB_DESCRIPTION));
+   m_disable_vram_copies->SetDescription(tr(TR_DISABLE_VRAM_COPIES_DESCRIPTION));
+diff --git a/Source/Core/DolphinQt/Config/Graphics/AdvancedWidget.h b/Source/Core/DolphinQt/Config/Graphics/AdvancedWidget.h
+index 3cf0269dd8..749af71f42 100644
+--- a/Source/Core/DolphinQt/Config/Graphics/AdvancedWidget.h
++++ b/Source/Core/DolphinQt/Config/Graphics/AdvancedWidget.h
+@@ -37,6 +37,7 @@ private:
+ 
+   // Utility
+   ConfigBool* m_prefetch_custom_textures;
++  ConfigBool* m_material_maps;
+   ConfigBool* m_dump_efb_target;
+   ConfigBool* m_dump_xfb_target;
+   ConfigBool* m_disable_vram_copies;
+diff --git a/Source/Core/VideoCommon/Assets/CustomTextureData.h b/Source/Core/VideoCommon/Assets/CustomTextureData.h
+index 4aecd74c64..d2908126e5 100644
+--- a/Source/Core/VideoCommon/Assets/CustomTextureData.h
++++ b/Source/Core/VideoCommon/Assets/CustomTextureData.h
+@@ -29,6 +29,10 @@ public:
+     std::vector<Level> m_levels;
+   };
+   std::vector<ArraySlice> m_slices;
++
++  // Index of the slice holding each companion map of a game texture, 0 if there is none.
++  u32 m_material_slice = 0;
++  u32 m_emissive_slice = 0;
+ };
+ 
+ bool LoadDDSTexture(CustomTextureData* texture, const std::string& filename);
+diff --git a/Source/Core/VideoCommon/Assets/DirectFilesystemAssetLibrary.cpp b/Source/Core/VideoCommon/Assets/DirectFilesystemAssetLibrary.cpp
+index 58b72ef110..ade9587307 100644
+--- a/Source/Core/VideoCommon/Assets/DirectFilesystemAssetLibrary.cpp
++++ b/Source/Core/VideoCommon/Assets/DirectFilesystemAssetLibrary.cpp
+@@ -339,6 +339,11 @@ CustomAssetLibrary::LoadInfo DirectFilesystemAssetLibrary::LoadTexture(const Ass
+   if (!PurgeInvalidMipsFromTextureData(asset_id, data))
+     return {};
+ 
++  if (const auto it = asset_map.find("material"); it != asset_map.end())
++    data->m_material_slice = AppendCompanionMapFromFile(asset_id, it->second, data);
++  if (const auto it = asset_map.find("emissive"); it != asset_map.end())
++    data->m_emissive_slice = AppendCompanionMapFromFile(asset_id, it->second, data);
++
+   return LoadInfo{GetAssetSize(*data)};
+ }
+ 
+diff --git a/Source/Core/VideoCommon/Assets/TextureAssetUtils.cpp b/Source/Core/VideoCommon/Assets/TextureAssetUtils.cpp
+index 4d2316081e..ac15f06b80 100644
+--- a/Source/Core/VideoCommon/Assets/TextureAssetUtils.cpp
++++ b/Source/Core/VideoCommon/Assets/TextureAssetUtils.cpp
+@@ -8,6 +8,7 @@
+ #include "Common/FileUtil.h"
+ #include "Common/Logging/Log.h"
+ #include "Common/StringUtil.h"
++#include "VideoCommon/MaterialMaps.h"
+ 
+ namespace VideoCommon
+ {
+@@ -24,13 +25,16 @@ bool LoadMips(const std::filesystem::path& asset_path, CustomTextureData::ArrayS
+   std::string extension;
+   SplitPath(PathToString(asset_path), &path, &filename, &extension);
+ 
++  // The mip suffix of a companion map goes before its tag, e.g. "<name>_mip1.mat.png"
++  const std::string companion_tag{MaterialMaps::SplitCompanionTag(&filename)};
++
+   std::string extension_lower = extension;
+   Common::ToLower(&extension_lower);
+ 
+   // Load additional mip levels
+   for (u32 mip_level = static_cast<u32>(data->m_levels.size());; mip_level++)
+   {
+-    const auto mip_level_filename = filename + fmt::format("_mip{}", mip_level);
++    const auto mip_level_filename = filename + fmt::format("_mip{}", mip_level) + companion_tag;
+ 
+     const auto full_path = path + mip_level_filename + extension;
+     if (!File::Exists(full_path))
+@@ -124,6 +128,39 @@ bool LoadTextureDataFromFile(const CustomAssetLibrary::AssetID& asset_id,
+   return false;
+ }
+ 
++u32 AppendCompanionMapFromFile(const CustomAssetLibrary::AssetID& asset_id,
++                               const std::filesystem::path& map_path, CustomTextureData* data)
++{
++  CustomTextureData map_data;
++  if (!LoadTextureDataFromFile(asset_id, map_path, AbstractTextureType::Texture_2D, &map_data) ||
++      map_data.m_slices.empty() || map_data.m_slices[0].m_levels.empty() ||
++      !PurgeInvalidMipsFromTextureData(asset_id, &map_data))
++  {
++    return 0;
++  }
++
++  const auto& color_levels = data->m_slices[0].m_levels;
++  auto& map_levels = map_data.m_slices[0].m_levels;
++  if (map_levels[0].width != color_levels[0].width ||
++      map_levels[0].height != color_levels[0].height ||
++      map_levels[0].format != color_levels[0].format || map_levels.size() < color_levels.size())
++  {
++    WARN_LOG_FMT(VIDEO,
++                 "Ignoring map '{}': it is {}x{} with format {} and {} levels, but its texture is "
++                 "{}x{} with format {} and {} levels.",
++                 PathToString(map_path), map_levels[0].width, map_levels[0].height,
++                 static_cast<int>(map_levels[0].format), map_levels.size(), color_levels[0].width,
++                 color_levels[0].height, static_cast<int>(color_levels[0].format),
++                 color_levels.size());
++    return 0;
++  }
++  while (map_levels.size() > color_levels.size())
++    map_levels.pop_back();
++
++  data->m_slices.push_back(std::move(map_data.m_slices[0]));
++  return static_cast<u32>(data->m_slices.size() - 1);
++}
++
+ bool ValidateTextureData(const CustomAssetLibrary::AssetID& asset_id, const CustomTextureData& data,
+                          u32 native_width, u32 native_height)
+ {
+@@ -135,7 +172,9 @@ bool ValidateTextureData(const CustomAssetLibrary::AssetID& asset_id, const Cust
+     return false;
+   }
+ 
+-  if (data.m_slices.size() > 1)
++  const std::size_t expected_slices =
++      1 + (data.m_material_slice != 0 ? 1 : 0) + (data.m_emissive_slice != 0 ? 1 : 0);
++  if (data.m_slices.size() > expected_slices)
+   {
+     ERROR_LOG_FMT(
+         VIDEO,
+diff --git a/Source/Core/VideoCommon/Assets/TextureAssetUtils.h b/Source/Core/VideoCommon/Assets/TextureAssetUtils.h
+index 8cf30547c2..e7551bfcf5 100644
+--- a/Source/Core/VideoCommon/Assets/TextureAssetUtils.h
++++ b/Source/Core/VideoCommon/Assets/TextureAssetUtils.h
+@@ -15,6 +15,12 @@ bool LoadTextureDataFromFile(const CustomAssetLibrary::AssetID& asset_id,
+                              const std::filesystem::path& asset_path, AbstractTextureType type,
+                              CustomTextureData* data);
+ 
++// Loads a companion map (see MaterialMaps.h) and appends it as a new slice of 'data'. The map is
++// skipped if it can't share a texture array with the first slice. Returns the index of the new
++// slice, or 0 if there is none.
++u32 AppendCompanionMapFromFile(const CustomAssetLibrary::AssetID& asset_id,
++                               const std::filesystem::path& map_path, CustomTextureData* data);
++
+ bool ValidateTextureData(const CustomAssetLibrary::AssetID& asset_id, const CustomTextureData& data,
+                          u32 native_width, u32 native_height);
+ 
+diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
+index 659dcf6912..9cb4d8b02c 100644
+--- a/Source/Core/VideoCommon/CMakeLists.txt
++++ b/Source/Core/VideoCommon/CMakeLists.txt
+@@ -113,6 +113,8 @@ add_library(videocommon
+   IndexGenerator.h
+   LightingShaderGen.cpp
+   LightingShaderGen.h
++  MaterialMaps.cpp
++  MaterialMaps.h
+   LookUpTables.h
+   NativeVertexFormat.h
+   NetPlayChatUI.cpp
+diff --git a/Source/Core/VideoCommon/ConstantManager.h b/Source/Core/VideoCommon/ConstantManager.h
+index ec587411dc..5acb13fe5c 100644
+--- a/Source/Core/VideoCommon/ConstantManager.h
++++ b/Source/Core/VideoCommon/ConstantManager.h
+@@ -61,6 +61,11 @@ struct alignas(16) PixelShaderConstants
+   LogicOp logic_op_mode;
+   // For custom shaders...
+   u32 time_ms;
++  // For material maps, 4 bits per texture map (see MaterialMaps.h)
++  u32 material_layers;
++  u32 emissive_layers;
++  float material_specular;
++  float material_y_sign;
+ };
+ 
+ struct alignas(16) VertexShaderConstants
+diff --git a/Source/Core/VideoCommon/HiresTextures.cpp b/Source/Core/VideoCommon/HiresTextures.cpp
+index 13a6256293..d0b0a5c4d4 100644
+--- a/Source/Core/VideoCommon/HiresTextures.cpp
++++ b/Source/Core/VideoCommon/HiresTextures.cpp
+@@ -19,6 +19,7 @@
+ #include "Core/ConfigManager.h"
+ #include "Core/System.h"
+ #include "VideoCommon/Assets/DirectFilesystemAssetLibrary.h"
++#include "VideoCommon/MaterialMaps.h"
+ #include "VideoCommon/OnScreenDisplay.h"
+ #include "VideoCommon/Resources/CustomResourceManager.h"
+ #include "VideoCommon/VideoConfig.h"
+@@ -96,6 +97,10 @@ void HiresTexture::Update()
+     const auto texture_paths =
+         Common::DoFileSearch(texture_directory, extensions, /*recursive*/ true);
+ 
++    const MaterialMaps::CompanionFiles companion_files =
++        g_ActiveConfig.UseMaterialMaps() ? MaterialMaps::FindCompanionFiles(texture_paths) :
++                                           MaterialMaps::CompanionFiles{};
++
+     bool failed_insert = false;
+     for (auto& path : texture_paths)
+     {
+@@ -104,6 +109,10 @@ void HiresTexture::Update()
+ 
+       if (filename.substr(0, s_format_prefix.length()) == s_format_prefix)
+       {
++        // Companion maps are loaded together with the texture that they belong to
++        if (!MaterialMaps::SplitCompanionTag(&filename).empty())
++          continue;
++
+         const size_t arb_index = filename.rfind("_arb");
+         const bool has_arbitrary_mipmaps = arb_index != std::string::npos;
+         if (has_arbitrary_mipmaps)
+@@ -119,8 +128,10 @@ void HiresTexture::Update()
+         {
+           // Since this is just a texture (single file) the mapper doesn't really matter
+           // just provide a string
+-          s_file_library->SetAssetIDMapData(filename, std::map<std::string, std::filesystem::path>{
+-                                                          {"texture", StringToPath(path)}});
++          VideoCommon::Assets::AssetMap asset_map{{"texture", StringToPath(path)}};
++          if (const auto iter = companion_files.find(filename); iter != companion_files.end())
++            asset_map.insert(iter->second.begin(), iter->second.end());
++          s_file_library->SetAssetIDMapData(filename, std::move(asset_map));
+ 
+           if (g_ActiveConfig.bCacheHiresTextures)
+           {
+diff --git a/Source/Core/VideoCommon/MaterialMaps.cpp b/Source/Core/VideoCommon/MaterialMaps.cpp
+new file mode 100644
+index 0000000000..70375c51d5
+--- /dev/null
++++ b/Source/Core/VideoCommon/MaterialMaps.cpp
+@@ -0,0 +1,286 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "VideoCommon/MaterialMaps.h"
++
++#include <array>
++#include <set>
++#include <utility>
++
++#include "Common/CommonTypes.h"
++#include "Common/StringUtil.h"
++#include "VideoCommon/BPMemory.h"
++#include "VideoCommon/PixelShaderGen.h"
++#include "VideoCommon/ShaderGenCommon.h"
++#include "VideoCommon/XFMemory.h"
++
++namespace MaterialMaps
++{
++namespace
++{
++struct CompanionTag
++{
++  std::string_view tag;
++  // Key in the asset map, empty for source files that only Ishiiruka's texture encoder reads.
++  std::string_view asset_key;
++};
++constexpr std::array<CompanionTag, 5> s_companion_tags{{
++    {".mat", "material"},
++    {".nrm", "material"},
++    {".lum", "emissive"},
++    {".bump", ""},
++    {".spec", ""},
++}};
++
++// Pairs of texture map and texture coordinate used by the TEV stages.
++std::set<std::pair<u32, u32>> GetTextureLookups(const pixel_shader_uid_data& uid_data)
++{
++  std::set<std::pair<u32, u32>> lookups;
++  for (u32 i = 0; i <= uid_data.genMode_numtevstages; ++i)
++  {
++    const auto& stage = uid_data.stagehash[i];
++    if (!stage.tevorders_enable || stage.tevorders_texcoord >= uid_data.genMode_numtexgens)
++      continue;
++
++    // Offsets from indirect textures are small and can be ignored, but not other coordinates.
++    const TevStageIndirect tevind{.hex = stage.tevind};
++    if (tevind.sw != IndTexWrap::ITW_OFF || tevind.tw != IndTexWrap::ITW_OFF || tevind.fb_addprev)
++      continue;
++
++    lookups.emplace(stage.tevorders_texmap, stage.tevorders_texcoord);
++  }
++  return lookups;
++}
++}  // namespace
++
++std::string_view SplitCompanionTag(std::string* filename)
++{
++  for (const CompanionTag& companion : s_companion_tags)
++  {
++    if (filename->ends_with(companion.tag))
++    {
++      filename->resize(filename->size() - companion.tag.size());
++      return companion.tag;
++    }
++  }
++  return {};
++}
++
++CompanionFiles FindCompanionFiles(const std::vector<std::string>& paths)
++{
++  CompanionFiles result;
++  for (const std::string& path : paths)
++  {
++    std::string filename;
++    SplitPath(path, nullptr, &filename, nullptr);
++    const std::string_view tag = SplitCompanionTag(&filename);
++    for (const CompanionTag& companion : s_companion_tags)
++    {
++      if (tag != companion.tag || companion.asset_key.empty())
++        continue;
++
++      if (const size_t arb_index = filename.rfind("_arb"); arb_index != std::string::npos)
++        filename.erase(arb_index, 4);
++
++      auto& file = result[filename][std::string(companion.asset_key)];
++      // If a texture has both, .mat is preferred to .nrm
++      if (file.empty() || tag != ".nrm")
++        file = StringToPath(path);
++    }
++  }
++  return result;
++}
++
++bool IsUsed(const ShaderHostConfig& host_config, const pixel_shader_uid_data& uid_data)
++{
++  return host_config.material_maps && host_config.per_pixel_lighting &&
++         !GetTextureLookups(uid_data).empty();
++}
++
++void WriteUniforms(ShaderCode& out)
++{
++  // Layer that holds the map of each texture, 4 bits per texture, 0 if it has none
++  out.Write("\tuint  material_layers;\n"
++            "\tuint  emissive_layers;\n"
++            "\tfloat material_specular;\n"
++            "\tfloat material_y_sign;\n");
++}
++
++static void WriteHighlights(ShaderCode& out, const LightingUidData& lighting, u32 num_channels)
++{
++  out.Write("float3 dolphin_material_highlights(float3 pos, float3 normal, float3 view, "
++            "float polish)\n"
++            "{{\n"
++            "\tfloat3 result = float3(0.0, 0.0, 0.0);\n");
++  for (u32 channel = 0; channel < num_channels; ++channel)
++  {
++    if ((lighting.enablelighting & (1 << channel)) == 0)
++      continue;
++
++    const u32 attnfunc = (lighting.attnfunc >> (2 * channel)) & 0x3;
++    const auto diffusefunc =
++        static_cast<DiffuseFunc>((lighting.diffusefunc >> (2 * channel)) & 0x3);
++    if (diffusefunc == DiffuseFunc::None)
++      continue;
++
++    for (u32 light = 0; light < 8; ++light)
++    {
++      if ((lighting.light_mask & (1u << (light + 8 * channel))) != 0)
++      {
++        out.Write("\tresult += dolphin_material_highlight(" I_LIGHTS
++                  "[{}], {}u, pos, normal, view, polish);\n",
++                  light, attnfunc);
++      }
++    }
++  }
++  out.Write("\treturn result;\n"
++            "}}\n\n");
++}
++
++void WriteFunctions(ShaderCode& out, const pixel_shader_uid_data& uid_data)
++{
++  out.Write(R"(
++struct DolphinMaterial
++{{
++  float3 gradient;  // sum of the slopes of all maps, in view space
++  float polish;
++  float count;
++  float3 emissive;
++}};
++
++// Based on http://www.thetenthplanet.de/archives/1180, with the sign of the determinant taken into
++// account so that the result doesn't depend on which way the graphics API's Y axis points.
++float3 dolphin_material_gradient(float3 normal, float3 pos, float2 uv, float2 slope)
++{{
++  float3 dpdx = dFdx(pos);
++  float3 dpdy = dFdy(pos);
++  float2 duvdx = dFdx(uv);
++  float2 duvdy = dFdy(uv);
++  float3 perp_y = cross(dpdy, normal);
++  float3 perp_x = cross(normal, dpdx);
++  float3 tangent = perp_y * duvdx.x + perp_x * duvdy.x;
++  float3 bitangent = perp_y * duvdx.y + perp_x * duvdy.y;
++  float len2 = max(dot(tangent, tangent), dot(bitangent, bitangent));
++  if (!(len2 > 0.0))
++    return float3(0.0, 0.0, 0.0);
++  float handedness = dot(dpdx, perp_y) < 0.0 ? -1.0 : 1.0;
++  return (tangent * slope.x + bitangent * slope.y) * (handedness / sqrt(len2));
++}}
++
++// Same attenuation as in dolphin_calculate_lighting_chn*
++float3 dolphin_material_highlight(Light light, uint attnfunc, float3 pos, float3 normal,
++                                  float3 view, float polish)
++{{
++  float3 ldir = light.pos.xyz - pos;
++  float dist2 = dot(ldir, ldir);
++  if (!(dist2 > 0.0))
++    return float3(0.0, 0.0, 0.0);
++  float dist = sqrt(dist2);
++  ldir /= dist;
++  float n_dot_l = dot(normal, ldir);
++
++  float attn = 1.0;
++  if (attnfunc == {spec}u)
++  {{
++    attn = n_dot_l >= 0.0 ? max(0.0, dot(normal, light.dir.xyz)) : 0.0;
++    float3 powers = float3(1.0, attn, attn * attn);
++    attn = max(0.0, dot(light.cosatt.xyz, powers)) / dot(normalize(light.distatt.xyz), powers);
++  }}
++  else if (attnfunc == {spot}u)
++  {{
++    attn = max(0.0, dot(ldir, light.dir.xyz));
++    attn = max(0.0, dot(light.cosatt.xyz, float3(1.0, attn, attn * attn))) /
++           dot(light.distatt.xyz, float3(1.0, dist, dist2));
++  }}
++
++  float3 halfway = ldir + view;
++  if (!(attn > 0.0) || !(dot(halfway, halfway) > 0.0))
++    return float3(0.0, 0.0, 0.0);
++  float highlight = pow(clamp(dot(normalize(halfway), normal), 0.0, 1.0), 4.0 + 60.0 * polish);
++  // Fade out instead of leaking through to the unlit side
++  highlight *= clamp(n_dot_l * 8.0, 0.0, 1.0);
++  return min(attn, 1.0) * highlight * float3(light.color.rgb);
++}}
++
++)",
++            fmt::arg("spec", static_cast<u32>(AttenuationFunc::Spec)),
++            fmt::arg("spot", static_cast<u32>(AttenuationFunc::Spot)));
++
++  WriteHighlights(out, uid_data.lighting, uid_data.numColorChans);
++
++  out.Write("DolphinMaterial dolphin_sample_material(float3 normal, float3 pos");
++  for (u32 i = 0; i < uid_data.genMode_numtexgens; ++i)
++    out.Write(", float3 tex{}", i);
++  out.Write(")\n"
++            "{{\n"
++            "\tDolphinMaterial material;\n"
++            "\tmaterial.gradient = float3(0.0, 0.0, 0.0);\n"
++            "\tmaterial.polish = 0.0;\n"
++            "\tmaterial.count = 0.0;\n"
++            "\tmaterial.emissive = float3(0.0, 0.0, 0.0);\n"
++            "\tif ((material_layers | emissive_layers) == 0u)\n"
++            "\t\treturn material;\n");
++  for (const auto& [texmap, texcoord] : GetTextureLookups(uid_data))
++  {
++    out.Write(R"(
++	{{
++		uint material_layer = (material_layers >> {shift}u) & 15u;
++		uint emissive_layer = (emissive_layers >> {shift}u) & 15u;
++		float2 uv = (tex{coord}.z == 0.0 ? tex{coord}.xy : tex{coord}.xy / tex{coord}.z) *
++		            float2({texdims}[{coord}].zw) / float2({texdims}[{map}].xy);
++		if (material_layer != 0u)
++		{{
++			float4 map = texture(samp[{map}], float3(uv, float(material_layer)));
++			float2 xy = map.ag * (255.0 / 127.0) - (128.0 / 127.0);
++			xy.y *= material_y_sign;
++			float z = sqrt(max(1.0 - dot(xy, xy), 0.01));
++			material.gradient += dolphin_material_gradient(normal, pos, uv, xy / z);
++			material.polish += map.r;
++			material.count += 1.0;
++		}}
++		if (emissive_layer != 0u)
++			material.emissive += texture(samp[{map}], float3(uv, float(emissive_layer))).rgb;
++	}}
++)",
++              fmt::arg("shift", texmap * 4), fmt::arg("coord", texcoord), fmt::arg("map", texmap),
++              fmt::arg("texdims", I_TEXDIMS));
++  }
++  out.Write("\tif (material.count > 0.0)\n"
++            "\t\tmaterial.polish /= material.count;\n"
++            "\treturn material;\n"
++            "}}\n\n");
++
++  out.Write("#define SAMPLE_MATERIAL(frag_input) dolphin_sample_material(frag_input.normal, "
++            "frag_input.position");
++  for (u32 i = 0; i < uid_data.genMode_numtexgens; ++i)
++    out.Write(", frag_input.tex{}", i);
++  out.Write(")\n\n");
++}
++
++void WriteSampling(ShaderCode& out)
++{
++  out.Write("\tDolphinMaterial material = SAMPLE_MATERIAL(frag_input);\n"
++            "\tif (material.count > 0.0 && dot(frag_input.normal, frag_input.normal) > 0.5)\n"
++            "\t\tfrag_input.normal = normalize(frag_input.normal + material.gradient);\n");
++}
++
++void WriteShading(ShaderCode& out)
++{
++  // Surfaces are more reflective at grazing angles
++  out.Write(R"(
++	if ((material_layers | emissive_layers) != 0u)
++	{{
++		float3 material_light = material.emissive * 255.0;
++		if (material.count > 0.0 && dot(frag_input.normal, frag_input.normal) > 0.5)
++		{{
++			float3 view = normalize(-frag_input.position);
++			float rim = pow(1.0 - clamp(dot(view, frag_input.normal), 0.0, 1.0), 1.627);
++			float strength = lerp(material.polish, sqrt(material.polish), rim) * material_specular;
++			material_light += strength * dolphin_material_highlights(
++				frag_input.position, frag_input.normal, view, material.polish);
++		}}
++		prev.rgb = min((prev.rgb & 255) + iround(material_light), int3(255, 255, 255));
++	}}
++)");
++}
++}  // namespace MaterialMaps
+diff --git a/Source/Core/VideoCommon/MaterialMaps.h b/Source/Core/VideoCommon/MaterialMaps.h
+new file mode 100644
+index 0000000000..9c855ffdf4
+--- /dev/null
++++ b/Source/Core/VideoCommon/MaterialMaps.h
+@@ -0,0 +1,48 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <map>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "VideoCommon/Assets/Types.h"
++
++class ShaderCode;
++union ShaderHostConfig;
++struct pixel_shader_uid_data;
++
++// Support for the material maps used by texture packs made for Ishiiruka-Dolphin.
++//
++// A custom texture "<name>.<ext>" can have companion maps with the same size, format and number of
++// levels, which are uploaded as extra layers of its texture array:
++//
++// "<name>.mat.<ext>" (or "<name>.nrm.<ext>", used by older packs) is the material map:
++//    Red: how polished the surface is, 0 is matte and 255 is mirror-like
++//    Green, Alpha: Y and X of the tangent space normal, unsigned
++//    Blue: height, only used by Ishiiruka's tessellation and ignored here
++// "<name>.lum.<ext>" is the emissive map, a color that is added on top of the lit surface.
++namespace MaterialMaps
++{
++// Base name of a texture to the maps found for it, in the form expected by the asset library.
++using CompanionFiles = std::map<std::string, VideoCommon::Assets::AssetMap, std::less<>>;
++
++// If the file name (without extension) is that of a companion map, removes the tag from it.
++// Returns the tag, or an empty string for any other file.
++std::string_view SplitCompanionTag(std::string* filename);
++
++CompanionFiles FindCompanionFiles(const std::vector<std::string>& paths);
++
++// Whether the shader has to be able to deal with textures that have companion maps.
++bool IsUsed(const ShaderHostConfig& host_config, const pixel_shader_uid_data& uid_data);
++
++void WriteUniforms(ShaderCode& out);
++void WriteFunctions(ShaderCode& out, const pixel_shader_uid_data& uid_data);
++
++// Replaces the normal of frag_input. Goes before the lighting calculations.
++void WriteSampling(ShaderCode& out);
++// Adds highlights and emissive color to prev. Goes after the last TEV stage.
++void WriteShading(ShaderCode& out);
++}  // namespace MaterialMaps
+diff --git a/Source/Core/VideoCommon/PixelShaderGen.cpp b/Source/Core/VideoCommon/PixelShaderGen.cpp
+index 669d80e317..f1520d2f19 100644
+--- a/Source/Core/VideoCommon/PixelShaderGen.cpp
++++ b/Source/Core/VideoCommon/PixelShaderGen.cpp
+@@ -11,6 +11,7 @@
+ #include "VideoCommon/BoundingBox.h"
+ #include "VideoCommon/DriverDetails.h"
+ #include "VideoCommon/LightingShaderGen.h"
++#include "VideoCommon/MaterialMaps.h"
+ #include "VideoCommon/RenderState.h"
+ #include "VideoCommon/VideoCommon.h"
+ #include "VideoCommon/VideoConfig.h"
+@@ -381,8 +382,10 @@ void WritePixelShaderCommonHeader(ShaderCode& out, APIType api_type,
+             "\tbool  blend_subtract_alpha;\n"
+             "\tbool  logic_op_enable;\n"
+             "\tuint  logic_op_mode;\n"
+-            "\tuint  time_ms;\n"
+-            "}};\n\n");
++            "\tuint  time_ms;\n");
++  if (host_config.material_maps)
++    MaterialMaps::WriteUniforms(out);
++  out.Write("}};\n\n");
+   out.Write("#define bpmem_combiners(i) (bpmem_pack1[(i)].xy)\n"
+             "#define bpmem_tevind(i) (bpmem_pack1[(i)].z)\n"
+             "#define bpmem_iref(i) (bpmem_pack1[(i)].w)\n"
+@@ -908,6 +911,9 @@ ShaderCode GeneratePixelShaderCode(APIType api_type, const ShaderHostConfig& hos
+     GenerateLightingShaderHeader(out, uid_data->lighting);
+   }
+ 
++  if (MaterialMaps::IsUsed(host_config, *uid_data))
++    MaterialMaps::WriteFunctions(out, *uid_data);
++
+   WriteFragmentDefinitions(api_type, host_config, uid_data, out);
+   WriteEmulatedFragmentBodyHeader(api_type, host_config, uid_data, out);
+ 
+@@ -1938,6 +1944,10 @@ void WriteFragmentBody(APIType api_type, const ShaderHostConfig& host_config,
+             "tevin_a=int4(0,0,0,0),tevin_b=int4(0,0,0,0),tevin_c=int4(0,0,0,0),tevin_d=int4(0,0,0,"
+             "0);\n\n");  // tev combiner inputs
+ 
++  const bool use_material_maps = MaterialMaps::IsUsed(host_config, *uid_data);
++  if (use_material_maps)
++    MaterialMaps::WriteSampling(out);
++
+   if (per_pixel_lighting)
+   {
+     if (uid_data->numColorChans > 0)
+@@ -2032,6 +2042,9 @@ void WriteFragmentBody(APIType api_type, const ShaderHostConfig& host_config,
+     }
+   }
+ 
++  if (use_material_maps)
++    MaterialMaps::WriteShading(out);
++
+   out.Write("\tfrag_output.last_texture = rawtextemp;\n");
+   out.Write("\tfrag_output.main = prev;\n");
+ }
+diff --git a/Source/Core/VideoCommon/PixelShaderManager.cpp b/Source/Core/VideoCommon/PixelShaderManager.cpp
+index d2bdadb9c8..e58eed6c5e 100644
+--- a/Source/Core/VideoCommon/PixelShaderManager.cpp
++++ b/Source/Core/VideoCommon/PixelShaderManager.cpp
+@@ -275,6 +275,24 @@ void PixelShaderManager::SetTexDims(int texmapid, u32 width, u32 height)
+   constants.texdims[texmapid][1] = height;
+ }
+ 
++void PixelShaderManager::SetMaterialMaps(u32 material_layers, u32 emissive_layers)
++{
++  const float specular = g_ActiveConfig.iHiresMaterialMapsSpecular / 100.0f;
++  const float y_sign = g_ActiveConfig.bHiresMaterialMapsFlipY ? -1.0f : 1.0f;
++  if (constants.material_layers == material_layers &&
++      constants.emissive_layers == emissive_layers && constants.material_specular == specular &&
++      constants.material_y_sign == y_sign)
++  {
++    return;
++  }
++
++  constants.material_layers = material_layers;
++  constants.emissive_layers = emissive_layers;
++  constants.material_specular = specular;
++  constants.material_y_sign = y_sign;
++  dirty = true;
++}
++
+ void PixelShaderManager::SetSamplerState(int texmapid, u32 tm0, u32 tm1)
+ {
+   if (constants.pack2[texmapid][2] != tm0 || constants.pack2[texmapid][3] != tm1)
+diff --git a/Source/Core/VideoCommon/PixelShaderManager.h b/Source/Core/VideoCommon/PixelShaderManager.h
+index 5d3fe7257e..e953125f84 100644
+--- a/Source/Core/VideoCommon/PixelShaderManager.h
++++ b/Source/Core/VideoCommon/PixelShaderManager.h
+@@ -33,6 +33,7 @@ public:
+   void SetDestAlphaChanged();
+   void SetTexDims(int texmapid, u32 width, u32 height);
+   void SetSamplerState(int texmapid, u32 tm0, u32 tm1);
++  void SetMaterialMaps(u32 material_layers, u32 emissive_layers);
+   void SetZTextureBias();
+   void SetViewportChanged();
+   void SetEfbScaleChanged(float scalex, float scaley);
+diff --git a/Source/Core/VideoCommon/ShaderGenCommon.cpp b/Source/Core/VideoCommon/ShaderGenCommon.cpp
+index e848beb693..f162ef5337 100644
+--- a/Source/Core/VideoCommon/ShaderGenCommon.cpp
++++ b/Source/Core/VideoCommon/ShaderGenCommon.cpp
+@@ -45,6 +45,7 @@ ShaderHostConfig ShaderHostConfig::GetCurrent()
+   bits.backend_dynamic_vertex_loader = g_backend_info.bSupportsDynamicVertexLoader;
+   bits.backend_vs_point_line_expand = g_ActiveConfig.UseVSForLinePointExpand();
+   bits.backend_gl_layer_in_fs = g_backend_info.bSupportsGLLayerInFS;
++  bits.material_maps = g_ActiveConfig.UseMaterialMaps();
+   return bits;
+ }
+ 
+diff --git a/Source/Core/VideoCommon/ShaderGenCommon.h b/Source/Core/VideoCommon/ShaderGenCommon.h
+index fe4d1141d0..2cf83e2bfe 100644
+--- a/Source/Core/VideoCommon/ShaderGenCommon.h
++++ b/Source/Core/VideoCommon/ShaderGenCommon.h
+@@ -180,6 +180,7 @@ union ShaderHostConfig
+   BitField<27, 1, bool, u32> backend_dynamic_vertex_loader;
+   BitField<28, 1, bool, u32> backend_vs_point_line_expand;
+   BitField<29, 1, bool, u32> backend_gl_layer_in_fs;
++  BitField<30, 1, bool, u32> material_maps;
+ 
+   static ShaderHostConfig GetCurrent();
+ };
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.cpp b/Source/Core/VideoCommon/TextureCacheBase.cpp
+index b84fceb737..309e3a65f3 100644
+--- a/Source/Core/VideoCommon/TextureCacheBase.cpp
++++ b/Source/Core/VideoCommon/TextureCacheBase.cpp
+@@ -146,7 +146,8 @@ void TextureCacheBase::Invalidate()
+ void TextureCacheBase::OnConfigChanged(const VideoConfig& config)
+ {
+   if (config.bHiresTextures != m_backup_config.hires_textures ||
+-      config.bCacheHiresTextures != m_backup_config.cache_hires_textures)
++      config.bCacheHiresTextures != m_backup_config.cache_hires_textures ||
++      config.UseMaterialMaps() != m_backup_config.material_maps)
+   {
+     HiresTexture::Update();
+   }
+@@ -159,6 +160,7 @@ void TextureCacheBase::OnConfigChanged(const VideoConfig& config)
+       config.bTexFmtOverlayEnable != m_backup_config.texfmt_overlay ||
+       config.bTexFmtOverlayCenter != m_backup_config.texfmt_overlay_center ||
+       config.bHiresTextures != m_backup_config.hires_textures ||
++      config.UseMaterialMaps() != m_backup_config.material_maps ||
+       config.bEnableGPUTextureDecoding != m_backup_config.gpu_texture_decoding ||
+       config.bDisableCopyToVRAM != m_backup_config.disable_vram_copies ||
+       config.bArbitraryMipmapDetection != m_backup_config.arbitrary_mipmap_detection ||
+@@ -249,6 +251,7 @@ void TextureCacheBase::SetBackupConfig(const VideoConfig& config)
+   m_backup_config.texfmt_overlay_center = config.bTexFmtOverlayCenter;
+   m_backup_config.hires_textures = config.bHiresTextures;
+   m_backup_config.cache_hires_textures = config.bCacheHiresTextures;
++  m_backup_config.material_maps = config.UseMaterialMaps();
+   m_backup_config.stereo_3d = config.stereo_mode != StereoMode::Off;
+   m_backup_config.efb_mono_depth = config.bStereoEFBMonoDepth;
+   m_backup_config.gpu_texture_decoding = config.bEnableGPUTextureDecoding;
+@@ -417,6 +420,8 @@ void TextureCacheBase::ScaleTextureCacheEntryTo(RcTcacheEntry& entry, u32 new_wi
+                       entry->texture.get(), entry->texture->GetConfig().GetRect());
+   entry->texture.swap(new_texture->texture);
+   entry->framebuffer.swap(new_texture->framebuffer);
++  entry->material_layer = 0;
++  entry->emissive_layer = 0;
+ 
+   // At this point new_texture has the old texture in it,
+   // we can potentially reuse this, so let's move it back to the pool
+@@ -1191,6 +1196,8 @@ void TextureCacheBase::BindTextures(BitSet32 used_textures,
+ {
+   auto& system = Core::System::GetInstance();
+   auto& pixel_shader_manager = system.GetPixelShaderManager();
++  u32 material_layers = 0;
++  u32 emissive_layers = 0;
+   for (u32 i = 0; i < m_bound_textures.size(); i++)
+   {
+     const RcTcacheEntry& tentry = m_bound_textures[i];
+@@ -1198,6 +1205,8 @@ void TextureCacheBase::BindTextures(BitSet32 used_textures,
+     {
+       g_gfx->SetTexture(i, tentry->texture.get());
+       pixel_shader_manager.SetTexDims(i, tentry->native_width, tentry->native_height);
++      material_layers |= tentry->material_layer << (i * 4);
++      emissive_layers |= tentry->emissive_layer << (i * 4);
+ 
+       auto& state = samplers[i];
+       g_gfx->SetSamplerState(i, state);
+@@ -1205,6 +1214,8 @@ void TextureCacheBase::BindTextures(BitSet32 used_textures,
+     }
+   }
+ 
++  pixel_shader_manager.SetMaterialMaps(material_layers, emissive_layers);
++
+   TMEM::FinalizeBinds(used_textures);
+ }
+ 
+@@ -1741,9 +1752,9 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
+   return entry;
+ }
+ 
+-// Note: the following function assumes all CustomTextureData has a single slice.  This is verified
+-// with the 'GameTexture::Validate' function after the data is loaded. Only a single slice is
+-// expected because each texture is loaded into a texture array
++// Note: the following function assumes that the first slice of CustomTextureData is the texture, and
++// that any other slice is a companion map with the same size, format and number of levels.  This is
++// verified when the data is loaded.
+ RcTcacheEntry TextureCacheBase::CreateTextureEntry(
+     const TextureCreationInfo& creation_info, const TextureInfo& texture_info,
+     const int safety_color_sample_size, VideoCommon::CustomTextureData* custom_texture_data,
+@@ -1760,20 +1771,27 @@ RcTcacheEntry TextureCacheBase::CreateTextureEntry(
+   {
+     const u32 texLevels = no_mips ? 1 : (u32)custom_texture_data->m_slices[0].m_levels.size();
+     const auto& first_level = custom_texture_data->m_slices[0].m_levels[0];
+-    const TextureConfig config(first_level.width, first_level.height, texLevels, 1, 1,
++    const u32 layers = static_cast<u32>(custom_texture_data->m_slices.size());
++    const TextureConfig config(first_level.width, first_level.height, texLevels, layers, 1,
+                                first_level.format, 0, AbstractTextureType::Texture_2DArray);
+     entry = AllocateCacheEntry(config);
+     if (!entry) [[unlikely]]
+       return entry;
+-    const auto& slice = custom_texture_data->m_slices[0];
+-    for (u32 level_index = 0;
+-         level_index < std::min(texLevels, static_cast<u32>(slice.m_levels.size())); ++level_index)
++    for (u32 layer = 0; layer < layers; ++layer)
+     {
+-      const auto& level = slice.m_levels[level_index];
+-      entry->texture->Load(level_index, level.width, level.height, level.row_length,
+-                           level.data.data(), level.data.size());
++      const auto& slice = custom_texture_data->m_slices[layer];
++      for (u32 level_index = 0;
++           level_index < std::min(texLevels, static_cast<u32>(slice.m_levels.size()));
++           ++level_index)
++      {
++        const auto& level = slice.m_levels[level_index];
++        entry->texture->Load(level_index, level.width, level.height, level.row_length,
++                             level.data.data(), level.data.size(), layer);
++      }
+     }
+ 
++    entry->material_layer = custom_texture_data->m_material_slice;
++    entry->emissive_layer = custom_texture_data->m_emissive_slice;
+     entry->has_arbitrary_mips = custom_arbitrary_mipmaps;
+     entry->is_custom_tex = true;
+   }
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.h b/Source/Core/VideoCommon/TextureCacheBase.h
+index 529ede1b2a..7777fe610b 100644
+--- a/Source/Core/VideoCommon/TextureCacheBase.h
++++ b/Source/Core/VideoCommon/TextureCacheBase.h
+@@ -175,6 +175,9 @@ struct TCacheEntry
+   u32 memory_stride = 0;
+   bool is_efb_copy = false;
+   bool is_custom_tex = false;
++  // Layers of the texture that hold its companion maps, 0 if there is none (see MaterialMaps.h)
++  u32 material_layer = 0;
++  u32 emissive_layer = 0;
+   bool may_have_overlapping_textures = true;
+   // indicates that the mips in this texture are arbitrary content, aren't just downscaled
+   bool has_arbitrary_mips = false;
+@@ -528,6 +531,7 @@ private:
+     bool texfmt_overlay_center;
+     bool hires_textures;
+     bool cache_hires_textures;
++    bool material_maps;
+     bool copy_cache_enable;
+     bool stereo_3d;
+     bool efb_mono_depth;
+diff --git a/Source/Core/VideoCommon/VideoConfig.cpp b/Source/Core/VideoCommon/VideoConfig.cpp
+index 60d95d055f..0a24213208 100644
+--- a/Source/Core/VideoCommon/VideoConfig.cpp
++++ b/Source/Core/VideoCommon/VideoConfig.cpp
+@@ -124,6 +124,9 @@ void VideoConfig::Refresh()
+   bDumpBaseTextures = Config::Get(Config::GFX_DUMP_BASE_TEXTURES);
+   bHiresTextures = Config::Get(Config::GFX_HIRES_TEXTURES);
+   bCacheHiresTextures = Config::Get(Config::GFX_CACHE_HIRES_TEXTURES);
++  bHiresMaterialMaps = Config::Get(Config::GFX_HIRES_MATERIAL_MAPS);
++  bHiresMaterialMapsFlipY = Config::Get(Config::GFX_HIRES_MATERIAL_MAPS_FLIP_Y);
++  iHiresMaterialMapsSpecular = Config::Get(Config::GFX_HIRES_MATERIAL_MAPS_SPECULAR);
+   bDumpEFBTarget = Config::Get(Config::GFX_DUMP_EFB_TARGET);
+   bDumpXFBTarget = Config::Get(Config::GFX_DUMP_XFB_TARGET);
+   bEnableGPUTextureDecoding = Config::Get(Config::GFX_ENABLE_GPU_TEXTURE_DECODING);
+@@ -174,6 +177,11 @@ void VideoConfig::Refresh()
+   stereo_convergence = Config::Get(Config::GFX_STEREO_CONVERGENCE) *
+                        Config::Get(Config::GFX_STEREO_CONVERGENCE_PERCENTAGE) * 0.01f;
+   bStereoSwapEyes = Config::Get(Config::GFX_STEREO_SWAP_EYES);
++
++  // Material maps are lit per pixel, so they imply per-pixel lighting.
++  if (UseMaterialMaps())
++    bEnablePixelLighting = true;
++
+   bStereoEFBMonoDepth = Config::Get(Config::GFX_STEREO_EFB_MONO_DEPTH);
+ 
+   bEFBAccessEnable = Config::Get(Config::GFX_HACK_EFB_ACCESS_ENABLE);
+diff --git a/Source/Core/VideoCommon/VideoConfig.h b/Source/Core/VideoCommon/VideoConfig.h
+index d686135491..a4e974c2af 100644
+--- a/Source/Core/VideoCommon/VideoConfig.h
++++ b/Source/Core/VideoCommon/VideoConfig.h
+@@ -275,6 +275,9 @@ struct VideoConfig final
+   bool bDumpBaseTextures = false;
+   bool bHiresTextures = false;
+   bool bCacheHiresTextures = false;
++  bool bHiresMaterialMaps = false;
++  bool bHiresMaterialMapsFlipY = false;
++  int iHiresMaterialMapsSpecular = 100;  // Percentage
+   bool bDumpEFBTarget = false;
+   bool bDumpXFBTarget = false;
+   bool bBorderlessFullscreen = false;
+@@ -374,6 +377,11 @@ struct VideoConfig final
+     return g_backend_info.bSupportsGPUTextureDecoding && bEnableGPUTextureDecoding &&
+            !bArbitraryMipmapDetection;
+   }
++  // Material maps occupy extra layers of a texture, which stereoscopy would mistake for the second eye.
++  bool UseMaterialMaps() const
++  {
++    return bHiresTextures && bHiresMaterialMaps && stereo_mode == StereoMode::Off;
++  }
+   bool UseVertexRounding() const { return bVertexRounding && iEFBScale != 1; }
+   bool ManualTextureSamplingWithCustomTextureSizes() const
+   {
+-- 
+2.43.0
+
