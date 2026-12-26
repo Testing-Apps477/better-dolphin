@@ -1,0 +1,984 @@
+From 5014431391295126e95ffc736bb64dc67cb4b9d4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 20:41:56 +0000
+Subject: [PATCH 2/2] VideoCommon: Add ambient occlusion, bloom and tone
+ mapping
+
+Apply them to the EFB between the 3D scene and the 2D elements drawn on
+top of it, so that menus and text aren't affected and the depth buffer
+of the scene is available. Post-processing shaders have neither.
+
+All of them are off by default, and can be set for each game.
+Not available with stereoscopic 3D.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPruPu2qHKVnQtM1Ku4
+---
+ Source/Core/Core/Config/GraphicsSettings.cpp  |  13 +-
+ Source/Core/Core/Config/GraphicsSettings.h    |   7 +
+ .../Config/Graphics/EnhancementsWidget.cpp    |  54 ++
+ .../Config/Graphics/EnhancementsWidget.h      |   2 +
+ Source/Core/VideoCommon/BPStructs.cpp         |   3 +
+ Source/Core/VideoCommon/CMakeLists.txt        |   2 +
+ Source/Core/VideoCommon/SceneEffects.cpp      | 554 ++++++++++++++++++
+ Source/Core/VideoCommon/SceneEffects.h        | 103 ++++
+ Source/Core/VideoCommon/VertexManagerBase.cpp |   4 +
+ Source/Core/VideoCommon/VideoBackendBase.cpp  |   3 +
+ Source/Core/VideoCommon/VideoConfig.cpp       |   7 +
+ Source/Core/VideoCommon/VideoConfig.h         |  14 +-
+ 12 files changed, 763 insertions(+), 3 deletions(-)
+ create mode 100644 Source/Core/VideoCommon/SceneEffects.cpp
+ create mode 100644 Source/Core/VideoCommon/SceneEffects.h
+
+diff --git a/Source/Core/Core/Config/GraphicsSettings.cpp b/Source/Core/Core/Config/GraphicsSettings.cpp
+index 792c6fc97c..ee1852fb29 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.cpp
++++ b/Source/Core/Core/Config/GraphicsSettings.cpp
+@@ -69,10 +69,19 @@ const Info<int> GFX_TEXTURE_PNG_COMPRESSION_LEVEL{
+ const Info<bool> GFX_HIRES_TEXTURES{{System::GFX, "Settings", "HiresTextures"}, false};
+ const Info<bool> GFX_CACHE_HIRES_TEXTURES{{System::GFX, "Settings", "CacheHiresTextures"}, false};
+ const Info<bool> GFX_HIRES_MATERIAL_MAPS{{System::GFX, "Settings", "HiresMaterialMaps"}, false};
+-const Info<bool> GFX_HIRES_MATERIAL_MAPS_FLIP_Y{
+-    {System::GFX, "Settings", "HiresMaterialMapsFlipY"}, false};
++const Info<bool> GFX_HIRES_MATERIAL_MAPS_FLIP_Y{{System::GFX, "Settings", "HiresMaterialMapsFlipY"},
++                                                false};
+ const Info<int> GFX_HIRES_MATERIAL_MAPS_SPECULAR{
+     {System::GFX, "Settings", "HiresMaterialMapsSpecular"}, 100};
++const Info<bool> GFX_SCENE_OCCLUSION{{System::GFX, "Enhancements", "SceneOcclusion"}, false};
++const Info<int> GFX_SCENE_OCCLUSION_STRENGTH{
++    {System::GFX, "Enhancements", "SceneOcclusionStrength"}, 100};
++const Info<bool> GFX_SCENE_BLOOM{{System::GFX, "Enhancements", "SceneBloom"}, false};
++const Info<int> GFX_SCENE_BLOOM_STRENGTH{{System::GFX, "Enhancements", "SceneBloomStrength"}, 50};
++const Info<bool> GFX_SCENE_TONE_MAPPING{{System::GFX, "Enhancements", "SceneToneMapping"}, false};
++const Info<int> GFX_SCENE_TONE_MAPPING_STRENGTH{
++    {System::GFX, "Enhancements", "SceneToneMappingStrength"}, 70};
++const Info<int> GFX_SCENE_EFFECTS_TRIGGER{{System::GFX, "Enhancements", "SceneEffectsTrigger"}, 0};
+ const Info<bool> GFX_DUMP_EFB_TARGET{{System::GFX, "Settings", "DumpEFBTarget"}, false};
+ const Info<bool> GFX_DUMP_XFB_TARGET{{System::GFX, "Settings", "DumpXFBTarget"}, false};
+ const Info<bool> GFX_DUMP_FRAMES_AS_IMAGES{{System::GFX, "Settings", "DumpFramesAsImages"}, false};
+diff --git a/Source/Core/Core/Config/GraphicsSettings.h b/Source/Core/Core/Config/GraphicsSettings.h
+index 5e5502c446..4adc58cbe4 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.h
++++ b/Source/Core/Core/Config/GraphicsSettings.h
+@@ -71,6 +71,13 @@ extern const Info<bool> GFX_CACHE_HIRES_TEXTURES;
+ extern const Info<bool> GFX_HIRES_MATERIAL_MAPS;
+ extern const Info<bool> GFX_HIRES_MATERIAL_MAPS_FLIP_Y;
+ extern const Info<int> GFX_HIRES_MATERIAL_MAPS_SPECULAR;
++extern const Info<bool> GFX_SCENE_OCCLUSION;
++extern const Info<int> GFX_SCENE_OCCLUSION_STRENGTH;
++extern const Info<bool> GFX_SCENE_BLOOM;
++extern const Info<int> GFX_SCENE_BLOOM_STRENGTH;
++extern const Info<bool> GFX_SCENE_TONE_MAPPING;
++extern const Info<int> GFX_SCENE_TONE_MAPPING_STRENGTH;
++extern const Info<int> GFX_SCENE_EFFECTS_TRIGGER;
+ extern const Info<bool> GFX_DUMP_EFB_TARGET;
+ extern const Info<bool> GFX_DUMP_XFB_TARGET;
+ extern const Info<bool> GFX_DUMP_FRAMES_AS_IMAGES;
+diff --git a/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp b/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp
+index 8d8eb3f54a..b0810cbfc4 100644
+--- a/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp
++++ b/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp
+@@ -18,6 +18,7 @@
+ #include "DolphinQt/Config/ConfigControls/ConfigBool.h"
+ #include "DolphinQt/Config/ConfigControls/ConfigChoice.h"
+ #include "DolphinQt/Config/ConfigControls/ConfigFloatSlider.h"
++#include "DolphinQt/Config/ConfigControls/ConfigSlider.h"
+ #include "DolphinQt/Config/GameConfigWidget.h"
+ #include "DolphinQt/Config/Graphics/ColorCorrectionConfigWindow.h"
+ #include "DolphinQt/Config/Graphics/GraphicsPane.h"
+@@ -253,12 +254,65 @@ void EnhancementsWidget::CreateWidgets()
+   }
+ 
+   main_layout->addWidget(enhancements_box);
++  main_layout->addWidget(CreateSceneEffectsBox());
+   main_layout->addWidget(stereoscopy_box);
+   main_layout->addStretch();
+ 
+   setLayout(main_layout);
+ }
+ 
++QGroupBox* EnhancementsWidget::CreateSceneEffectsBox()
++{
++  auto* const box = new QGroupBox(tr("Scene Effects"));
++  auto* const layout = new QGridLayout();
++  box->setLayout(layout);
++
++  const auto add_effect = [&](const QString& name, const QString& description,
++                              const Config::Info<bool>& enabled, const Config::Info<int>& strength,
++                              int maximum) {
++    auto* const checkbox = new ConfigBool(name, enabled, m_game_layer);
++    checkbox->SetDescription(description);
++    auto* const slider = new ConfigSlider(0, maximum, strength, m_game_layer, 10);
++    slider->SetTitle(name);
++    slider->SetDescription(tr("Strength of the effect."));
++    slider->setEnabled(checkbox->isChecked());
++    connect(checkbox, &ConfigBool::toggled, slider, &ConfigSlider::setEnabled);
++
++    const int row = layout->rowCount();
++    layout->addWidget(checkbox, row, 0);
++    layout->addWidget(slider, row, 1);
++  };
++
++  add_effect(tr("Ambient Occlusion"),
++             tr("Adds soft shadows to corners and to where objects touch each other.<br><br>Has a "
++                "medium impact on performance.<br><br><dolphin_emphasis>If unsure, leave this "
++                "unchecked.</dolphin_emphasis>"),
++             Config::GFX_SCENE_OCCLUSION, Config::GFX_SCENE_OCCLUSION_STRENGTH, 200);
++  add_effect(tr("Bloom"),
++             tr("Makes bright parts of the scene glow.<br><br>Many games already have their own "
++                "bloom, which this is added to.<br><br><dolphin_emphasis>If unsure, leave this "
++                "unchecked.</dolphin_emphasis>"),
++             Config::GFX_SCENE_BLOOM, Config::GFX_SCENE_BLOOM_STRENGTH, 200);
++  add_effect(tr("Tone Mapping"),
++             tr("Gives the scene more contrast and richer colors, like film does.<br><br>"
++                "<dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>"),
++             Config::GFX_SCENE_TONE_MAPPING, Config::GFX_SCENE_TONE_MAPPING_STRENGTH, 100);
++
++  auto* const trigger = new ConfigChoice({tr("Before 2D Elements"), tr("At the End of the Frame")},
++                                         Config::GFX_SCENE_EFFECTS_TRIGGER, m_game_layer);
++  trigger->SetTitle(tr("Apply Scene Effects"));
++  trigger->SetDescription(
++      tr("When to apply the effects above.<br><br><b>Before 2D Elements</b> leaves menus and text "
++         "alone.<br><b>At the End of the Frame</b> affects everything on the screen. Try this if "
++         "parts of the scene are missing the effects.<br><br><dolphin_emphasis>If unsure, select "
++         "Before 2D Elements.</dolphin_emphasis>"));
++  const int row = layout->rowCount();
++  layout->addWidget(new QLabel(tr("Apply:")), row, 0);
++  layout->addWidget(trigger, row, 1);
++
++  return box;
++}
++
+ void EnhancementsWidget::ConnectWidgets()
+ {
+   connect(m_3d_mode, &QComboBox::currentIndexChanged, this, [this] {
+diff --git a/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.h b/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.h
+index e0cf40fd97..1a22863a42 100644
+--- a/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.h
++++ b/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.h
+@@ -11,6 +11,7 @@ class ConfigComplexChoice;
+ class ConfigStringChoice;
+ class ConfigFloatSlider;
+ class GraphicsPane;
++class QGroupBox;
+ class QPushButton;
+ class ToolTipPushButton;
+ 
+@@ -34,6 +35,7 @@ public:
+ 
+ private:
+   void CreateWidgets();
++  QGroupBox* CreateSceneEffectsBox();
+   void ConnectWidgets();
+   void AddDescriptions();
+ 
+diff --git a/Source/Core/VideoCommon/BPStructs.cpp b/Source/Core/VideoCommon/BPStructs.cpp
+index 1bcfb84206..de73d35f62 100644
+--- a/Source/Core/VideoCommon/BPStructs.cpp
++++ b/Source/Core/VideoCommon/BPStructs.cpp
+@@ -31,6 +31,7 @@
+ #include "VideoCommon/PixelEngine.h"
+ #include "VideoCommon/PixelShaderManager.h"
+ #include "VideoCommon/Present.h"
++#include "VideoCommon/SceneEffects.h"
+ #include "VideoCommon/Statistics.h"
+ #include "VideoCommon/TMEM.h"
+ #include "VideoCommon/TextureCacheBase.h"
+@@ -300,6 +301,8 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
+ 
+     if (destStride != 0)
+     {
++      g_scene_effects->OnEFBCopy(PE_copy.copy_to_xfb, PE_copy.clear);
++
+       // bpmem.zcontrol.pixel_format to PixelFormat::Z24 is when the game wants to copy from
+       // ZBuffer (Zbuffer uses 24-bit Format)
+       bool is_depth_copy = bpmem.zcontrol.pixel_format == PixelFormat::Z24;
+diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
+index 9cb4d8b02c..f4c5b2ec80 100644
+--- a/Source/Core/VideoCommon/CMakeLists.txt
++++ b/Source/Core/VideoCommon/CMakeLists.txt
+@@ -164,6 +164,8 @@ add_library(videocommon
+   Resources/TextureDataResource.h
+   Resources/TexturePool.cpp
+   Resources/TexturePool.h
++  SceneEffects.cpp
++  SceneEffects.h
+   ShaderCache.cpp
+   ShaderCache.h
+   ShaderCompileUtils.cpp
+diff --git a/Source/Core/VideoCommon/SceneEffects.cpp b/Source/Core/VideoCommon/SceneEffects.cpp
+new file mode 100644
+index 0000000000..237a515a4a
+--- /dev/null
++++ b/Source/Core/VideoCommon/SceneEffects.cpp
+@@ -0,0 +1,554 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "VideoCommon/SceneEffects.h"
++
++#include <algorithm>
++#include <cmath>
++#include <string>
++#include <string_view>
++
++#include "Common/Logging/Log.h"
++#include "VideoCommon/AbstractFramebuffer.h"
++#include "VideoCommon/AbstractGfx.h"
++#include "VideoCommon/AbstractPipeline.h"
++#include "VideoCommon/AbstractShader.h"
++#include "VideoCommon/AbstractTexture.h"
++#include "VideoCommon/BPFunctions.h"
++#include "VideoCommon/BPMemory.h"
++#include "VideoCommon/FramebufferManager.h"
++#include "VideoCommon/FramebufferShaderGen.h"
++#include "VideoCommon/VertexManagerBase.h"
++#include "VideoCommon/VideoCommon.h"
++#include "VideoCommon/VideoConfig.h"
++
++std::unique_ptr<VideoCommon::SceneEffects> g_scene_effects;
++
++namespace VideoCommon
++{
++namespace
++{
++constexpr std::string_view s_uniforms = R"(
++UBO_BINDING(std140, 1) uniform PSBlock
++{
++  float4 u_depth;
++  float4 u_view;
++  float4 u_region;
++  float4 u_bounds;
++  float4 u_params;
++  float4 u_target;
++};
++
++float2 GetCoords()
++{
++  return gl_FragCoord.xy * u_target.xy;
++}
++
++float2 ClampCoords(float2 uv)
++{
++  return clamp(uv, u_bounds.xy, u_bounds.zw);
++}
++)";
++
++constexpr std::string_view s_depth_functions = R"(
++float GetRawDepth(float2 uv)
++{
++  float depth = texture(samp0, float3(ClampCoords(uv), 0.0)).r;
++  return REVERSED_DEPTH ? depth : 1.0 - depth;
++}
++
++// Distance from the camera, along the direction that it looks in
++float GetDistance(float raw_depth)
++{
++  float ndc = (raw_depth - u_depth.z) / u_depth.w;
++  return max(u_depth.y / min(ndc + u_depth.x, -1e-9), 1e-6);
++}
++)";
++
++// Based on "Scalable Ambient Obscurance" by McGuire, Mara and Luebke.  The size of a unit is
++// different in every game, so the radius is relative to the screen instead of the scene.
++constexpr std::string_view s_occlusion_shader = R"(
++float3 GetPosition(float2 uv)
++{
++  uv = ClampCoords(uv);
++  float2 ndc = (uv - u_region.xy) / u_region.zw * 2.0 - 1.0;
++  float dist = GetDistance(GetRawDepth(uv));
++  return float3((ndc + u_view.zw) * u_view.xy, 1.0) * dist;
++}
++
++void main()
++{
++  float2 uv = GetCoords();
++  ocol0 = float4(1.0, 1.0, 1.0, 1.0);
++
++  // Nothing was drawn here, or it's part of a sky that is drawn at the far plane
++  if (GetRawDepth(uv) >= 0.99999)
++    return;
++
++  float3 pos = GetPosition(uv);
++  float3 left = pos - GetPosition(uv - float2(u_target.x, 0.0));
++  float3 right = GetPosition(uv + float2(u_target.x, 0.0)) - pos;
++  float3 up = pos - GetPosition(uv - float2(0.0, u_target.y));
++  float3 down = GetPosition(uv + float2(0.0, u_target.y)) - pos;
++  float3 dx = abs(left.z) < abs(right.z) ? left : right;
++  float3 dy = abs(up.z) < abs(down.z) ? up : down;
++  float3 normal = cross(dx, dy);
++  if (!(dot(normal, normal) > 0.0))
++    return;
++  normal = normalize(normal);
++  if (dot(normal, pos) > 0.0)
++    normal = -normal;
++
++  float2 screen_radius = u_params.y * u_region.zw * float2(u_view.y / u_view.x, 1.0);
++  float radius = u_params.y * 2.0 * u_view.y * pos.z;
++  float radius2 = radius * radius;
++
++  // 4x4 pattern, which gets removed by a blur of the same size
++  int2 pixel = int2(gl_FragCoord.xy) & 3;
++  float noise = float((pixel.x * 5 + pixel.y * 11 + (pixel.x ^ pixel.y) * 2) & 15) / 16.0;
++
++  const int SAMPLES = 16;
++  float sum = 0.0;
++  for (int i = 0; i < SAMPLES; i++)
++  {
++    float distance_from_center = (float(i) + 0.5 + 0.5 * noise) / float(SAMPLES);
++    float angle = float(i) * 2.39996323 + noise * 6.2831853;
++    float2 offset = float2(cos(angle), sin(angle)) * distance_from_center;
++    float3 to_sample = GetPosition(uv + offset * screen_radius) - pos;
++    float len2 = dot(to_sample, to_sample);
++    float falloff = max(1.0 - len2 / radius2, 0.0);
++    float height = dot(to_sample, normal) - 0.002 * pos.z;
++    sum += falloff * max(height, 0.0) / sqrt(len2 + 0.0001 * radius2);
++  }
++  float occlusion = clamp(sum * 3.5 / float(SAMPLES), 0.0, 1.0);
++  ocol0 = float4(1.0 - occlusion, 0.0, 0.0, 1.0);
++}
++)";
++
++constexpr std::string_view s_occlusion_blur_shader = R"(
++void main()
++{
++  float2 uv = GetCoords();
++  float center = GetDistance(GetRawDepth(uv));
++  float sum = 0.0;
++  float total = 0.0;
++  for (int y = 0; y < 4; y++)
++  {
++    for (int x = 0; x < 4; x++)
++    {
++      float2 coords = ClampCoords(uv + (float2(float(x), float(y)) - 1.5) * u_target.xy);
++      // Don't blur across the edges of objects
++      float difference = abs(GetDistance(GetRawDepth(coords)) / center - 1.0);
++      float weight = max(1.0 - difference * 25.0, 0.0001);
++      sum += texture(samp1, float3(coords, 0.0)).r * weight;
++      total += weight;
++    }
++  }
++  float result = sum / total;
++  ocol0 = float4(result, result, result, 1.0);
++}
++)";
++
++constexpr std::string_view s_bright_shader = R"(
++void main()
++{
++  float2 uv = GetCoords();
++  float3 sum = float3(0.0, 0.0, 0.0);
++  for (int y = 0; y < 4; y++)
++  {
++    for (int x = 0; x < 4; x++)
++    {
++      float2 coords = uv + (float2(float(x), float(y)) - 1.5) * 0.25 * u_target.xy;
++      float3 color = texture(samp0, float3(ClampCoords(coords), 0.0)).rgb;
++      float brightness = max(color.r, max(color.g, color.b));
++      sum += color * smoothstep(0.55, 1.0, brightness);
++    }
++  }
++  ocol0 = float4(sum / 16.0, 1.0);
++}
++)";
++
++constexpr std::string_view s_blur_shader = R"(
++void main()
++{
++  float2 uv = GetCoords();
++  float3 sum = float3(0.0, 0.0, 0.0);
++  float total = 0.0;
++  for (int i = -8; i <= 8; i++)
++  {
++    float weight = exp(-float(i * i) / 24.0);
++    float2 coords = ClampCoords(uv + float(i) * u_target.zw);
++    sum += texture(samp0, float3(coords, 0.0)).rgb * weight;
++    total += weight;
++  }
++  ocol0 = float4(sum / total, 1.0);
++}
++)";
++
++constexpr std::string_view s_composite_shader = R"(
++// Fitted ACES curve by Krzysztof Narkowicz
++float3 Filmic(float3 x)
++{
++  return (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
++}
++
++void main()
++{
++  float2 uv = GetCoords();
++  float3 color = texture(samp0, float3(uv, 0.0)).rgb;
++
++  if (u_params.x > 0.0)
++  {
++    float occlusion = 1.0 - texture(samp1, float3(ClampCoords(uv), 0.0)).r;
++    // Light sources and other bright surfaces don't get darker
++    float brightness = dot(color, float3(0.299, 0.587, 0.114));
++    occlusion *= 1.0 - 0.7 * brightness * brightness;
++    color *= clamp(1.0 - occlusion * u_params.x, 0.0, 1.0);
++  }
++
++  if (u_params.z > 0.0)
++  {
++    float3 glow = texture(samp2, float3(ClampCoords(uv), 0.0)).rgb * 0.5 +
++                  texture(samp3, float3(ClampCoords(uv), 0.0)).rgb;
++    glow *= u_params.z * 0.5;
++    // Never gets brighter than white
++    color = 1.0 - (1.0 - color) * (1.0 - clamp(glow, 0.0, 1.0));
++  }
++
++  if (u_params.w > 0.0)
++  {
++    const float EXPOSURE = 0.6;
++    float3 linear_color = pow(color, float3(2.2, 2.2, 2.2));
++    float3 mapped = Filmic(linear_color * EXPOSURE) /
++                    Filmic(float3(EXPOSURE, EXPOSURE, EXPOSURE));
++    mapped = pow(clamp(mapped, 0.0, 1.0), float3(0.45454545, 0.45454545, 0.45454545));
++    // Colors that aren't already saturated get a bit more vivid
++    float highest = max(mapped.r, max(mapped.g, mapped.b));
++    float lowest = min(mapped.r, min(mapped.g, mapped.b));
++    float gray = dot(mapped, float3(0.299, 0.587, 0.114));
++    mapped = lerp(float3(gray, gray, gray), mapped, 1.0 + 0.1 * (1.0 - (highest - lowest)));
++    color = lerp(color, clamp(mapped, 0.0, 1.0), u_params.w);
++  }
++
++  ocol0 = float4(color, 1.0);
++}
++)";
++
++std::string GetPixelShader(std::string_view body, u32 num_samplers, bool uses_depth)
++{
++  std::string code;
++  for (u32 i = 0; i < num_samplers; ++i)
++    code += fmt::format("SAMPLER_BINDING({0}) uniform sampler2DArray samp{0};\n", i);
++
++  // Coordinates come from gl_FragCoord, but the output of the vertex shader has to be declared
++  code += g_backend_info.bSupportsGeometryShaders ?
++              "VARYING_LOCATION(0) in VertexData {\n  float3 v_tex0;\n};\n" :
++              "VARYING_LOCATION(0) in float3 v_tex0;\n";
++  code += "FRAGMENT_OUTPUT_LOCATION(0) out float4 ocol0;\n";
++  code += fmt::format("#define REVERSED_DEPTH {}\n", g_backend_info.bSupportsReversedDepthRange);
++  code += s_uniforms;
++  if (uses_depth)
++    code += s_depth_functions;
++  code += body;
++  return code;
++}
++
++MathUtil::Rectangle<int> GetViewportRect(const Viewport& viewport)
++{
++  const float x_offset = static_cast<float>(bpmem.scissorOffset.x << 1);
++  const float y_offset = static_cast<float>(bpmem.scissorOffset.y << 1);
++  const float half_width = std::abs(viewport.wd);
++  const float half_height = std::abs(viewport.ht);
++  return {static_cast<int>(std::lround(viewport.xOrig - x_offset - half_width)),
++          static_cast<int>(std::lround(viewport.yOrig - y_offset - half_height)),
++          static_cast<int>(std::lround(viewport.xOrig - x_offset + half_width)),
++          static_cast<int>(std::lround(viewport.yOrig - y_offset + half_height))};
++}
++
++// Shadow maps, reflections, minimaps and so on use a smaller viewport than the main scene
++bool CoversMostOfScreen(const Viewport& viewport)
++{
++  MathUtil::Rectangle<int> rect = GetViewportRect(viewport);
++  rect.ClampUL(0, 0, EFB_WIDTH, EFB_HEIGHT);
++  return rect.GetWidth() >= 400 && rect.GetHeight() >= 300;
++}
++}  // namespace
++
++SceneEffects::SceneEffects() = default;
++SceneEffects::~SceneEffects() = default;
++
++void SceneEffects::OnDraw()
++{
++  if (!g_ActiveConfig.UseSceneEffects() || m_applied || !CoversMostOfScreen(xfmem.viewport))
++    return;
++
++  if (xfmem.projection.type == ProjectionType::Perspective)
++  {
++    // The sky often has its own projection and doesn't write to the depth buffer
++    if (bpmem.zmode.test_enable && bpmem.zmode.update_enable && bpmem.blendmode.color_update)
++    {
++      m_has_scene = true;
++      m_projection = xfmem.projection.rawProjection;
++      m_viewport = xfmem.viewport;
++    }
++  }
++  else if (m_has_scene && bpmem.blendmode.color_update &&
++           g_ActiveConfig.iSceneEffectsTrigger == static_cast<int>(Trigger::BeforeOverlay))
++  {
++    Apply();
++  }
++}
++
++void SceneEffects::OnEFBCopy(bool copy_to_xfb, bool clear)
++{
++  if (copy_to_xfb)
++  {
++    if (m_has_scene && !m_applied && g_ActiveConfig.UseSceneEffects())
++      Apply();
++    m_applied = false;
++    m_has_scene = false;
++  }
++  else if (clear)
++  {
++    // What was drawn until now was only for a texture
++    m_has_scene = false;
++  }
++}
++
++bool SceneEffects::CreateTarget(Target* target, u32 width, u32 height, const char* name)
++{
++  target->texture = g_gfx->CreateTexture(
++      TextureConfig(width, height, 1, 1, 1, AbstractTextureFormat::RGBA8,
++                    AbstractTextureFlag_RenderTarget, AbstractTextureType::Texture_2DArray),
++      name);
++  if (!target->texture)
++    return false;
++  target->framebuffer = g_gfx->CreateFramebuffer(target->texture.get(), nullptr);
++  return target->framebuffer != nullptr;
++}
++
++void SceneEffects::ReleaseResources()
++{
++  m_scene_texture.reset();
++  m_occlusion = {};
++  m_occlusion_blurred = {};
++  m_bloom = {};
++}
++
++bool SceneEffects::CreateResources()
++{
++  const AbstractTexture* const efb = g_framebuffer_manager->GetEFBColorTexture();
++  if (m_scene_texture && m_scene_texture->GetWidth() == efb->GetWidth() &&
++      m_scene_texture->GetHeight() == efb->GetHeight())
++  {
++    return true;
++  }
++
++  ReleaseResources();
++  m_scene_texture =
++      g_gfx->CreateTexture(TextureConfig(efb->GetWidth(), efb->GetHeight(), 1, 1, 1,
++                                         efb->GetFormat(), 0, AbstractTextureType::Texture_2DArray),
++                           "Scene effects color texture");
++
++  // Half of the internal resolution is enough for ambient occlusion
++  const u32 occlusion_width = std::max(efb->GetWidth() / 2, EFB_WIDTH);
++  const u32 occlusion_height = std::max(efb->GetHeight() / 2, EFB_HEIGHT);
++  // These don't depend on the internal resolution, so that the glow always has the same size
++  return m_scene_texture &&
++         CreateTarget(&m_occlusion, occlusion_width, occlusion_height, "Occlusion texture") &&
++         CreateTarget(&m_occlusion_blurred, occlusion_width, occlusion_height,
++                      "Blurred occlusion texture") &&
++         CreateTarget(&m_bloom[0][0], EFB_WIDTH / 2, EFB_HEIGHT / 2, "Bloom texture 0") &&
++         CreateTarget(&m_bloom[0][1], EFB_WIDTH / 2, EFB_HEIGHT / 2, "Bloom blur texture 0") &&
++         CreateTarget(&m_bloom[1][0], EFB_WIDTH / 8, EFB_HEIGHT / 8, "Bloom texture 1") &&
++         CreateTarget(&m_bloom[1][1], EFB_WIDTH / 8, EFB_HEIGHT / 8, "Bloom blur texture 1");
++}
++
++bool SceneEffects::CompilePipelines()
++{
++  // The state of the EFB changes with the anti-aliasing setting
++  const FramebufferState efb_state = g_framebuffer_manager->GetEFBFramebufferState();
++  if (m_pipelines[PASS_COMPOSITE] && m_efb_state.hex == efb_state.hex)
++    return true;
++  m_efb_state = efb_state;
++
++  if (!m_vertex_shader)
++  {
++    m_vertex_shader = g_gfx->CreateShaderFromSource(
++        ShaderStage::Vertex, FramebufferShaderGen::GenerateScreenQuadVertexShader(), nullptr,
++        "Scene effects vertex shader");
++    if (!m_vertex_shader)
++      return false;
++  }
++
++  struct PassInfo
++  {
++    std::string_view shader;
++    u32 num_samplers;
++    bool uses_depth;
++    const char* name;
++  };
++  static constexpr std::array<PassInfo, NUM_PASSES> passes{{
++      {s_occlusion_shader, 1, true, "Occlusion pixel shader"},
++      {s_occlusion_blur_shader, 2, true, "Occlusion blur pixel shader"},
++      {s_bright_shader, 1, false, "Bloom bright pixel shader"},
++      {s_blur_shader, 1, false, "Bloom blur pixel shader"},
++      {s_composite_shader, 4, false, "Scene effects composite pixel shader"},
++  }};
++
++  for (u32 i = 0; i < NUM_PASSES; ++i)
++  {
++    if (m_pipelines[i] && i != PASS_COMPOSITE)
++      continue;
++
++    const PassInfo& pass = passes[i];
++    const auto pixel_shader = g_gfx->CreateShaderFromSource(
++        ShaderStage::Pixel, GetPixelShader(pass.shader, pass.num_samplers, pass.uses_depth),
++        nullptr, pass.name);
++    if (!pixel_shader)
++      return false;
++
++    AbstractPipelineConfig config;
++    config.vertex_shader = m_vertex_shader.get();
++    config.pixel_shader = pixel_shader.get();
++    config.rasterization_state = RenderState::GetNoCullRasterizationState(PrimitiveType::Triangles);
++    config.depth_state = RenderState::GetNoDepthTestingDepthState();
++    config.blending_state = RenderState::GetNoBlendingBlendState();
++    config.framebuffer_state = RenderState::GetRGBA8FramebufferState();
++    config.usage = AbstractPipelineUsage::Utility;
++    if (i == PASS_COMPOSITE)
++    {
++      // Games can use the alpha channel of the EFB for their own effects
++      config.blending_state.alpha_update = false;
++      config.framebuffer_state = efb_state;
++    }
++    m_pipelines[i] = g_gfx->CreatePipeline(config);
++    if (!m_pipelines[i])
++      return false;
++  }
++  return true;
++}
++
++void SceneEffects::DrawPass(Pass pass, const Target& target, const AbstractTexture* source,
++                            const SamplerState& sampler, const AbstractTexture* second_source,
++                            float blur_x, float blur_y)
++{
++  const MathUtil::Rectangle<int> rect = target.texture->GetRect();
++  m_uniforms.target = {1.0f / rect.GetWidth(), 1.0f / rect.GetHeight(), blur_x, blur_y};
++  g_vertex_manager->UploadUtilityUniforms(&m_uniforms, sizeof(m_uniforms));
++
++  g_gfx->SetAndDiscardFramebuffer(target.framebuffer.get());
++  g_gfx->SetViewportAndScissor(rect);
++  g_gfx->SetPipeline(m_pipelines[pass].get());
++  g_gfx->SetTexture(0, source);
++  g_gfx->SetSamplerState(0, sampler);
++  if (second_source)
++  {
++    g_gfx->SetTexture(1, second_source);
++    g_gfx->SetSamplerState(1, RenderState::GetPointSamplerState());
++  }
++  g_gfx->Draw(0, 3);
++  target.texture->FinishedRendering();
++}
++
++void SceneEffects::Apply()
++{
++  m_applied = true;
++  if (m_failed || !g_gfx->SupportsUtilityDrawing())
++    return;
++
++  if (!CreateResources() || !CompilePipelines())
++  {
++    ERROR_LOG_FMT(VIDEO, "Failed to set up the scene effects, they will be disabled.");
++    ReleaseResources();
++    m_failed = true;
++    return;
++  }
++
++  const bool use_occlusion = g_ActiveConfig.bSceneOcclusion;
++  const bool use_bloom = g_ActiveConfig.bSceneBloom;
++
++  AbstractFramebuffer* const efb = g_framebuffer_manager->GetEFBFramebuffer();
++  const float efb_width = static_cast<float>(efb->GetWidth());
++  const float efb_height = static_cast<float>(efb->GetHeight());
++
++  const MathUtil::Rectangle<int> viewport_rect = GetViewportRect(m_viewport);
++  MathUtil::Rectangle<int> visible_rect = viewport_rect;
++  visible_rect.ClampUL(0, 0, EFB_WIDTH, EFB_HEIGHT);
++  const MathUtil::Rectangle<int> region = g_gfx->ConvertFramebufferRectangle(
++      g_framebuffer_manager->ConvertEFBRectangle(viewport_rect), efb);
++  const MathUtil::Rectangle<int> visible = g_gfx->ConvertFramebufferRectangle(
++      g_framebuffer_manager->ConvertEFBRectangle(visible_rect), efb);
++
++  // See Projection::Raw, z / w is between -1 (near) and 0 (far) on the console
++  const float flip = g_backend_info.bUsesLowerLeftOrigin ? 1.0f : -1.0f;
++  m_uniforms.depth = {m_projection[4], m_projection[5], m_viewport.farZ / 16777216.0f,
++                      m_viewport.zRange / 16777216.0f};
++  m_uniforms.view = {1.0f / std::abs(m_projection[0]), 1.0f / std::abs(m_projection[2]),
++                     m_projection[1], m_projection[3] * flip};
++  m_uniforms.region = {region.left / efb_width, region.top / efb_height,
++                       region.GetWidth() / efb_width, region.GetHeight() / efb_height};
++  m_uniforms.bounds = {(visible.left + 0.5f) / efb_width, (visible.top + 0.5f) / efb_height,
++                       (visible.right - 0.5f) / efb_width, (visible.bottom - 0.5f) / efb_height};
++  m_uniforms.params = {
++      use_occlusion ? g_ActiveConfig.iSceneOcclusionStrength / 100.0f : 0.0f, 0.07f,
++      use_bloom ? g_ActiveConfig.iSceneBloomStrength / 100.0f : 0.0f,
++      g_ActiveConfig.bSceneToneMapping ? g_ActiveConfig.iSceneToneMappingStrength / 100.0f : 0.0f};
++
++  AbstractTexture* const color = g_framebuffer_manager->ResolveEFBColorTexture(visible);
++  AbstractTexture* const depth =
++      use_occlusion ? g_framebuffer_manager->ResolveEFBDepthTexture(visible) : nullptr;
++
++  g_gfx->BeginUtilityDrawing();
++
++  // The EFB can't be read while drawing to it
++  m_scene_texture->CopyRectangleFromTexture(color, visible, 0, 0, visible, 0, 0);
++  m_scene_texture->FinishedRendering();
++
++  const SamplerState point = RenderState::GetPointSamplerState();
++  const SamplerState linear = RenderState::GetLinearSamplerState();
++  if (use_occlusion)
++  {
++    depth->FinishedRendering();
++    DrawPass(PASS_OCCLUSION, m_occlusion, depth, point);
++    DrawPass(PASS_OCCLUSION_BLUR, m_occlusion_blurred, depth, point, m_occlusion.texture.get());
++  }
++
++  if (use_bloom)
++  {
++    const AbstractTexture* source = m_scene_texture.get();
++    for (size_t i = 0; i < m_bloom.size(); ++i)
++    {
++      const Target& target = m_bloom[i][0];
++      const Target& temp = m_bloom[i][1];
++      if (i == 0)
++        DrawPass(PASS_BRIGHT, target, source, linear);
++      const float pixel_width = 1.0f / target.texture->GetWidth();
++      const float pixel_height = 1.0f / target.texture->GetHeight();
++      const AbstractTexture* const blur_source = i == 0 ? target.texture.get() : source;
++      DrawPass(PASS_BLUR, temp, blur_source, linear, nullptr, pixel_width, 0.0f);
++      DrawPass(PASS_BLUR, target, temp.texture.get(), linear, nullptr, 0.0f, pixel_height);
++      source = target.texture.get();
++    }
++  }
++
++  m_uniforms.target = {1.0f / efb_width, 1.0f / efb_height, 0.0f, 0.0f};
++  g_vertex_manager->UploadUtilityUniforms(&m_uniforms, sizeof(m_uniforms));
++  g_gfx->SetFramebuffer(efb);
++  g_gfx->SetViewportAndScissor(efb->GetRect());
++  g_gfx->SetScissorRect(visible);
++  g_gfx->SetPipeline(m_pipelines[PASS_COMPOSITE].get());
++  g_gfx->SetTexture(0, m_scene_texture.get());
++  g_gfx->SetSamplerState(0, point);
++  // Everything that the shader declares has to be bound, even if it doesn't use it
++  g_gfx->SetTexture(1, use_occlusion ? m_occlusion_blurred.texture.get() : m_scene_texture.get());
++  g_gfx->SetTexture(2, use_bloom ? m_bloom[0][0].texture.get() : m_scene_texture.get());
++  g_gfx->SetTexture(3, use_bloom ? m_bloom[1][0].texture.get() : m_scene_texture.get());
++  for (u32 i = 1; i < 4; ++i)
++    g_gfx->SetSamplerState(i, linear);
++  g_gfx->Draw(0, 3);
++
++  g_gfx->EndUtilityDrawing();
++  g_framebuffer_manager->FlagPeekCacheAsOutOfDate();
++}
++}  // namespace VideoCommon
+diff --git a/Source/Core/VideoCommon/SceneEffects.h b/Source/Core/VideoCommon/SceneEffects.h
+new file mode 100644
+index 0000000000..26b8c35776
+--- /dev/null
++++ b/Source/Core/VideoCommon/SceneEffects.h
+@@ -0,0 +1,103 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <memory>
++
++#include "Common/CommonTypes.h"
++#include "Common/MathUtil.h"
++#include "VideoCommon/RenderState.h"
++#include "VideoCommon/XFMemory.h"
++
++class AbstractFramebuffer;
++class AbstractPipeline;
++class AbstractShader;
++class AbstractTexture;
++struct VideoConfig;
++
++namespace VideoCommon
++{
++// Ambient occlusion, bloom and tone mapping. Unlike post-processing shaders, which get the finished
++// picture, these are applied to the EFB once per frame, between the 3D scene and the 2D elements
++// that games draw on top of it. They can also use the depth buffer.
++class SceneEffects
++{
++public:
++  enum class Trigger : int
++  {
++    // At the first orthographic draw that covers most of the screen after the 3D scene
++    BeforeOverlay = 0,
++    // When the finished picture is copied to the XFB, which includes 2D elements
++    EndOfFrame = 1,
++  };
++
++  SceneEffects();
++  ~SceneEffects();
++
++  // Has to be called before each draw, while no utility draw is in progress.
++  void OnDraw();
++  // Has to be called before each copy from the EFB.
++  void OnEFBCopy(bool copy_to_xfb, bool clear);
++
++private:
++  enum Pass : u32
++  {
++    PASS_OCCLUSION,
++    PASS_OCCLUSION_BLUR,
++    PASS_BRIGHT,
++    PASS_BLUR,
++    PASS_COMPOSITE,
++    NUM_PASSES
++  };
++
++  struct Target
++  {
++    std::unique_ptr<AbstractTexture> texture;
++    std::unique_ptr<AbstractFramebuffer> framebuffer;
++  };
++
++  // Matches the uniform block in the shaders
++  struct Uniforms
++  {
++    std::array<float, 4> depth;   // projection and depth range, for getting the view space depth
++    std::array<float, 4> view;    // size of the view at a depth of 1, center of the projection
++    std::array<float, 4> region;  // offset and size of the viewport in the EFB
++    std::array<float, 4> bounds;  // area that is valid to sample
++    std::array<float, 4> params;  // strength of occlusion, its radius, bloom and tone mapping
++    std::array<float, 4> target;  // size of a pixel in the output, blur direction
++  };
++  static_assert(sizeof(Uniforms) == 96);
++
++  void Apply();
++  bool CreateResources();
++  void ReleaseResources();
++  bool CompilePipelines();
++  bool CreateTarget(Target* target, u32 width, u32 height, const char* name);
++  void DrawPass(Pass pass, const Target& target, const AbstractTexture* source,
++                const SamplerState& sampler, const AbstractTexture* second_source = nullptr,
++                float blur_x = 0.0f, float blur_y = 0.0f);
++
++  std::unique_ptr<AbstractShader> m_vertex_shader;
++  std::array<std::unique_ptr<AbstractPipeline>, NUM_PASSES> m_pipelines;
++  FramebufferState m_efb_state{};
++
++  std::unique_ptr<AbstractTexture> m_scene_texture;
++  Target m_occlusion;
++  Target m_occlusion_blurred;
++  // Small and wide glow, each with a second target to blur them
++  std::array<std::array<Target, 2>, 2> m_bloom;
++  bool m_failed = false;
++
++  // State of the 3D scene in the current frame
++  bool m_has_scene = false;
++  bool m_applied = false;
++  Projection::Raw m_projection{};
++  Viewport m_viewport{};
++
++  Uniforms m_uniforms{};
++};
++}  // namespace VideoCommon
++
++extern std::unique_ptr<VideoCommon::SceneEffects> g_scene_effects;
+diff --git a/Source/Core/VideoCommon/VertexManagerBase.cpp b/Source/Core/VideoCommon/VertexManagerBase.cpp
+index 7c1f9166ce..9e4113b0f4 100644
+--- a/Source/Core/VideoCommon/VertexManagerBase.cpp
++++ b/Source/Core/VideoCommon/VertexManagerBase.cpp
+@@ -33,6 +33,7 @@
+ #include "VideoCommon/PerfQueryBase.h"
+ #include "VideoCommon/PixelShaderGen.h"
+ #include "VideoCommon/PixelShaderManager.h"
++#include "VideoCommon/SceneEffects.h"
+ #include "VideoCommon/Statistics.h"
+ #include "VideoCommon/TextureCacheBase.h"
+ #include "VideoCommon/VertexLoaderManager.h"
+@@ -559,6 +560,9 @@ void VertexManagerBase::Flush()
+     pixel_shader_manager.constants.time_ms = seconds_elapsed * 1000;
+   }
+ 
++  if (!m_cull_all)
++    g_scene_effects->OnDraw();
++
+   CalculateNormals(VertexLoaderManager::GetCurrentVertexFormat());
+   // Calculate ZSlope for zfreeze
+   const auto used_textures = UsedTextures();
+diff --git a/Source/Core/VideoCommon/VideoBackendBase.cpp b/Source/Core/VideoCommon/VideoBackendBase.cpp
+index 4f6eec17d5..256b5359ed 100644
+--- a/Source/Core/VideoCommon/VideoBackendBase.cpp
++++ b/Source/Core/VideoCommon/VideoBackendBase.cpp
+@@ -59,6 +59,7 @@
+ #include "VideoCommon/PixelShaderManager.h"
+ #include "VideoCommon/Present.h"
+ #include "VideoCommon/Resources/CustomResourceManager.h"
++#include "VideoCommon/SceneEffects.h"
+ #include "VideoCommon/TMEM.h"
+ #include "VideoCommon/TextureCacheBase.h"
+ #include "VideoCommon/VertexLoaderManager.h"
+@@ -328,6 +329,7 @@ bool VideoBackendBase::InitializeShared(std::unique_ptr<AbstractGfx> gfx,
+   g_shader_cache = std::make_unique<VideoCommon::ShaderCache>();
+   g_graphics_mod_manager = std::make_unique<GraphicsModManager>();
+   g_widescreen = std::make_unique<WidescreenManager>();
++  g_scene_effects = std::make_unique<VideoCommon::SceneEffects>();
+ 
+   if (!g_vertex_manager->Initialize() || !g_shader_cache->Initialize() ||
+       !g_perf_query->Initialize() || !g_presenter->Initialize() ||
+@@ -382,6 +384,7 @@ void VideoBackendBase::ShutdownShared()
+   if (g_texture_cache)
+     g_texture_cache->Shutdown();
+ 
++  g_scene_effects.reset();
+   g_bounding_box.reset();
+   g_perf_query.reset();
+   g_graphics_mod_manager.reset();
+diff --git a/Source/Core/VideoCommon/VideoConfig.cpp b/Source/Core/VideoCommon/VideoConfig.cpp
+index 0a24213208..ec6d0e4ace 100644
+--- a/Source/Core/VideoCommon/VideoConfig.cpp
++++ b/Source/Core/VideoCommon/VideoConfig.cpp
+@@ -127,6 +127,13 @@ void VideoConfig::Refresh()
+   bHiresMaterialMaps = Config::Get(Config::GFX_HIRES_MATERIAL_MAPS);
+   bHiresMaterialMapsFlipY = Config::Get(Config::GFX_HIRES_MATERIAL_MAPS_FLIP_Y);
+   iHiresMaterialMapsSpecular = Config::Get(Config::GFX_HIRES_MATERIAL_MAPS_SPECULAR);
++  bSceneOcclusion = Config::Get(Config::GFX_SCENE_OCCLUSION);
++  iSceneOcclusionStrength = Config::Get(Config::GFX_SCENE_OCCLUSION_STRENGTH);
++  bSceneBloom = Config::Get(Config::GFX_SCENE_BLOOM);
++  iSceneBloomStrength = Config::Get(Config::GFX_SCENE_BLOOM_STRENGTH);
++  bSceneToneMapping = Config::Get(Config::GFX_SCENE_TONE_MAPPING);
++  iSceneToneMappingStrength = Config::Get(Config::GFX_SCENE_TONE_MAPPING_STRENGTH);
++  iSceneEffectsTrigger = Config::Get(Config::GFX_SCENE_EFFECTS_TRIGGER);
+   bDumpEFBTarget = Config::Get(Config::GFX_DUMP_EFB_TARGET);
+   bDumpXFBTarget = Config::Get(Config::GFX_DUMP_XFB_TARGET);
+   bEnableGPUTextureDecoding = Config::Get(Config::GFX_ENABLE_GPU_TEXTURE_DECODING);
+diff --git a/Source/Core/VideoCommon/VideoConfig.h b/Source/Core/VideoCommon/VideoConfig.h
+index a4e974c2af..27e6aee66f 100644
+--- a/Source/Core/VideoCommon/VideoConfig.h
++++ b/Source/Core/VideoCommon/VideoConfig.h
+@@ -278,6 +278,13 @@ struct VideoConfig final
+   bool bHiresMaterialMaps = false;
+   bool bHiresMaterialMapsFlipY = false;
+   int iHiresMaterialMapsSpecular = 100;  // Percentage
++  bool bSceneOcclusion = false;
++  int iSceneOcclusionStrength = 100;  // Percentage
++  bool bSceneBloom = false;
++  int iSceneBloomStrength = 50;  // Percentage
++  bool bSceneToneMapping = false;
++  int iSceneToneMappingStrength = 70;  // Percentage
++  int iSceneEffectsTrigger = 0;        // VideoCommon::SceneEffects::Trigger
+   bool bDumpEFBTarget = false;
+   bool bDumpXFBTarget = false;
+   bool bBorderlessFullscreen = false;
+@@ -377,11 +384,16 @@ struct VideoConfig final
+     return g_backend_info.bSupportsGPUTextureDecoding && bEnableGPUTextureDecoding &&
+            !bArbitraryMipmapDetection;
+   }
+-  // Material maps occupy extra layers of a texture, which stereoscopy would mistake for the second eye.
++  // Material maps occupy extra layers of a texture, which stereoscopy would mistake for the
++  // second eye.
+   bool UseMaterialMaps() const
+   {
+     return bHiresTextures && bHiresMaterialMaps && stereo_mode == StereoMode::Off;
+   }
++  bool UseSceneEffects() const
++  {
++    return (bSceneOcclusion || bSceneBloom || bSceneToneMapping) && stereo_mode == StereoMode::Off;
++  }
+   bool UseVertexRounding() const { return bVertexRounding && iEFBScale != 1; }
+   bool ManualTextureSamplingWithCustomTextureSizes() const
+   {
+-- 
+2.43.0
+
