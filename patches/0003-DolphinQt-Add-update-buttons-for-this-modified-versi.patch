@@ -1,0 +1,959 @@
+From 4a5b42e8744d392188636b872cc4a20874507102 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 21:55:12 +0000
+Subject: [PATCH] DolphinQt: Add update buttons for this modified version
+
+"Check for Updates" looks at the releases of the GitHub repository that the
+build came from. If there is a newer one, Updater.exe downloads the zip,
+checks its SHA-256, replaces the changed files and starts Dolphin again.
+
+"Check for Official Dolphin Release" only tells the user whether there is a
+newer official release than the one this version is based on.
+
+Both are in the Help menu and in the General settings. Dolphin's own update
+server is not used, as its builds would replace this version.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPpVnWj8qMpBzYRfBHR
+---
+ CMakeLists.txt                                |   3 +
+ Source/Core/CMakeLists.txt                    |   2 +-
+ Source/Core/DolphinQt/CMakeLists.txt          |   4 +-
+ Source/Core/DolphinQt/ForkUpdater.cpp         | 150 ++++++++++++++
+ Source/Core/DolphinQt/ForkUpdater.h           |  15 ++
+ Source/Core/DolphinQt/MenuBar.cpp             |  12 ++
+ .../Core/DolphinQt/Settings/GeneralPane.cpp   |  25 +++
+ Source/Core/DolphinQt/Settings/GeneralPane.h  |   1 +
+ Source/Core/UICommon/CMakeLists.txt           |   8 +
+ Source/Core/UICommon/ForkUpdate.cpp           | 196 ++++++++++++++++++
+ Source/Core/UICommon/ForkUpdate.h             |  62 ++++++
+ Source/Core/UpdaterCommon/UpdaterCommon.cpp   | 183 ++++++++++++++++
+ Source/Core/WinUpdater/CMakeLists.txt         |   4 +
+ Source/Core/WinUpdater/WinUI.cpp              |   9 +
+ 14 files changed, 672 insertions(+), 2 deletions(-)
+ create mode 100644 Source/Core/DolphinQt/ForkUpdater.cpp
+ create mode 100644 Source/Core/DolphinQt/ForkUpdater.h
+ create mode 100644 Source/Core/UICommon/ForkUpdate.cpp
+ create mode 100644 Source/Core/UICommon/ForkUpdate.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f07f697..bef8db3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -115,6 +115,9 @@ option(ENABLE_VULKAN "Enables vulkan video backend" ON)
+ option(USE_DISCORD_PRESENCE "Enables Discord Rich Presence, show the current game on Discord" ON)
+ option(USE_MGBA "Enables GBA controllers emulation using libmgba" ON)
+ option(ENABLE_AUTOUPDATE "Enables support for automatic updates" ON)
++set(FORK_REPOSITORY "" CACHE STRING "GitHub repository (owner/name) that this modified Dolphin gets its updates from")
++set(FORK_RELEASE "" CACHE STRING "Release tag that this build is published as, empty to leave out the update buttons")
++set(FORK_DOLPHIN_VERSION "" CACHE STRING "Official Dolphin release that this build is based on")
+ option(USE_RETRO_ACHIEVEMENTS "Enables integration with retroachievements.org" ON)
+ option(ENABLE_CCACHE "Enables CCache compiler cache" OFF)
+ 
+diff --git a/Source/Core/CMakeLists.txt b/Source/Core/CMakeLists.txt
+index 3349637..9189131 100644
+--- a/Source/Core/CMakeLists.txt
++++ b/Source/Core/CMakeLists.txt
+@@ -27,7 +27,7 @@ if (APPLE AND ENABLE_AUTOUPDATE)
+   add_subdirectory(MacUpdater)
+ endif()
+ 
+-if (WIN32 AND ENABLE_AUTOUPDATE)
++if (WIN32 AND (ENABLE_AUTOUPDATE OR FORK_RELEASE))
+   add_subdirectory(WinUpdater)
+ endif()
+ 
+diff --git a/Source/Core/DolphinQt/CMakeLists.txt b/Source/Core/DolphinQt/CMakeLists.txt
+index ad8298e..437018e 100644
+--- a/Source/Core/DolphinQt/CMakeLists.txt
++++ b/Source/Core/DolphinQt/CMakeLists.txt
+@@ -280,6 +280,8 @@ add_executable(dolphin-emu
+   FIFO/FIFOAnalyzer.h
+   FIFO/FIFOPlayerWindow.cpp
+   FIFO/FIFOPlayerWindow.h
++  ForkUpdater.cpp
++  ForkUpdater.h
+   GameCount.cpp
+   GameCount.h
+   GameList/GameList.cpp
+@@ -551,7 +553,7 @@ if (WIN32)
+       -P="${PROJECT_SOURCE_DIR}/CMake/DolphinSymlinkOrCopy.cmake"
+   )
+ 
+-  if (ENABLE_AUTOUPDATE)
++  if (ENABLE_AUTOUPDATE OR FORK_RELEASE)
+     # Symlink build_info.txt
+     add_custom_command(TARGET dolphin-emu POST_BUILD
+       COMMAND ${CMAKE_COMMAND}
+diff --git a/Source/Core/DolphinQt/ForkUpdater.cpp b/Source/Core/DolphinQt/ForkUpdater.cpp
+new file mode 100644
+index 0000000..5610a0a
+--- /dev/null
++++ b/Source/Core/DolphinQt/ForkUpdater.cpp
+@@ -0,0 +1,150 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "DolphinQt/ForkUpdater.h"
++
++#include <concepts>
++#include <memory>
++#include <utility>
++
++#include <QApplication>
++#include <QObject>
++#include <QProgressDialog>
++#include <QThread>
++
++#include "Core/Core.h"
++#include "Core/System.h"
++
++#include "DolphinQt/QtUtils/ModalMessageBox.h"
++
++#include "UICommon/ForkUpdate.h"
++
++namespace ForkUpdater
++{
++namespace
++{
++bool s_updater_started = false;
++
++QString Tr(const char* text)
++{
++  return QObject::tr(text);
++}
++
++// Runs check on another thread while showing a small window, then passes its result to on_done.
++template <std::invocable<> Check, typename OnDone>
++void RunCheck(QWidget* parent, Check check, OnDone on_done)
++{
++  auto* const progress = new QProgressDialog(Tr("Checking for updates..."), Tr("Cancel"), 0, 0,
++                                             parent);
++  progress->setWindowTitle(Tr("Check for Updates"));
++  progress->setWindowModality(Qt::WindowModal);
++  progress->setMinimumDuration(0);
++  progress->show();
++
++  auto result = std::make_shared<decltype(check())>();
++  auto* const thread = QThread::create([result, check] { *result = check(); });
++  QObject::connect(thread, &QThread::finished, progress,
++                   [result, progress, parent, on_done = std::move(on_done)] {
++                     const bool canceled = progress->wasCanceled();
++                     progress->deleteLater();
++                     progress->hide();
++                     if (!canceled)
++                       on_done(parent, *result);
++                   });
++  QObject::connect(thread, &QThread::finished, thread, &QObject::deleteLater);
++  thread->start();
++}
++
++void ShowCheckFailed(QWidget* parent)
++{
++  ModalMessageBox::warning(
++      parent, Tr("Check for Updates"),
++      Tr("Couldn't check for updates. Make sure you're online, then try again in a few minutes."));
++}
++
++void OnUpdateChecked(QWidget* parent, const ForkUpdate::CheckResult& result)
++{
++  const QString title = Tr("Check for Updates");
++  switch (result.status)
++  {
++  case ForkUpdate::Status::Failed:
++    ShowCheckFailed(parent);
++    return;
++  case ForkUpdate::Status::UpToDate:
++    ModalMessageBox::information(parent, title,
++                                 Tr("You have the newest version (%1).")
++                                     .arg(QString::fromStdString(result.package.release)));
++    return;
++  case ForkUpdate::Status::Available:
++    break;
++  }
++
++  // Never close a running game. The updater waits until Dolphin is closed.
++  const bool is_game_running = !Core::IsUninitialized(Core::System::GetInstance());
++  if (!ForkUpdate::StartUpdater(result.package, !is_game_running))
++  {
++    ModalMessageBox::critical(
++        parent, title,
++        Tr("A new version (%1) is available, but the updater couldn't be started. You can "
++           "download it here:<br><a href=\"%2\">%2</a>")
++            .arg(QString::fromStdString(result.package.release),
++                 QString::fromStdString(ForkUpdate::GetReleasesPage())));
++    return;
++  }
++
++  s_updater_started = true;
++  if (is_game_running)
++  {
++    ModalMessageBox::information(
++        parent, title,
++        Tr("A new version (%1) is available. It will be installed when you close Dolphin.")
++            .arg(QString::fromStdString(result.package.release)));
++    return;
++  }
++  QApplication::closeAllWindows();
++}
++
++void OnOfficialReleaseChecked(QWidget* parent, const ForkUpdate::OfficialResult& result)
++{
++  const QString title = Tr("Official Dolphin Release");
++  const QString newest = QString::fromStdString(result.version);
++  switch (result.status)
++  {
++  case ForkUpdate::Status::Failed:
++    ShowCheckFailed(parent);
++    return;
++  case ForkUpdate::Status::UpToDate:
++    ModalMessageBox::information(
++        parent, title,
++        Tr("There is no newer official release. Your version already includes Dolphin %1.")
++            .arg(QString::fromStdString(ForkUpdate::GetOfficialVersion())));
++    return;
++  case ForkUpdate::Status::Available:
++    ModalMessageBox::information(
++        parent, title,
++        Tr("<h3>Dolphin %1 is out</h3>Your version is based on Dolphin %2.<br><br>Nothing was "
++           "downloaded or changed. Ask Claude to add Dolphin %1 to your version, then use "
++           "<b>Check for Updates</b> to install it.<br><br>"
++           "<a href=\"https://dolphin-emu.org/blog/\">See what's new in Dolphin</a>")
++            .arg(newest, QString::fromStdString(ForkUpdate::GetOfficialVersion())));
++    return;
++  }
++}
++}  // namespace
++
++void CheckForUpdate(QWidget* parent)
++{
++  if (s_updater_started)
++  {
++    ModalMessageBox::information(parent, Tr("Check for Updates"),
++                                 Tr("An update will be installed when you close Dolphin."));
++    return;
++  }
++  RunCheck(parent, ForkUpdate::CheckForUpdate, OnUpdateChecked);
++}
++
++void CheckForOfficialRelease(QWidget* parent)
++{
++  RunCheck(parent, ForkUpdate::CheckForOfficialRelease, OnOfficialReleaseChecked);
++}
++}  // namespace ForkUpdater
+diff --git a/Source/Core/DolphinQt/ForkUpdater.h b/Source/Core/DolphinQt/ForkUpdater.h
+new file mode 100644
+index 0000000..efb382e
+--- /dev/null
++++ b/Source/Core/DolphinQt/ForkUpdater.h
+@@ -0,0 +1,15 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++class QWidget;
++
++// What the update buttons do. See UICommon/ForkUpdate.h.
++namespace ForkUpdater
++{
++// Looks for a new build of this modified Dolphin, then installs it and restarts.
++void CheckForUpdate(QWidget* parent);
++// Only tells the user whether there is a new official Dolphin release.
++void CheckForOfficialRelease(QWidget* parent);
++}  // namespace ForkUpdater
+diff --git a/Source/Core/DolphinQt/MenuBar.cpp b/Source/Core/DolphinQt/MenuBar.cpp
+index 40164c9..d5a996c 100644
+--- a/Source/Core/DolphinQt/MenuBar.cpp
++++ b/Source/Core/DolphinQt/MenuBar.cpp
+@@ -51,6 +51,7 @@
+ #include "DiscIO/Enums.h"
+ #include "DiscIO/NANDImporter.h"
+ 
++#include "DolphinQt/ForkUpdater.h"
+ #include "DolphinQt/Host.h"
+ #include "DolphinQt/NANDRepairDialog.h"
+ #include "DolphinQt/QtUtils/DolphinFileDialog.h"
+@@ -65,6 +66,7 @@
+ #include "DolphinQt/Updater.h"
+ 
+ #include "UICommon/AutoUpdate.h"
++#include "UICommon/ForkUpdate.h"
+ #include "UICommon/GameFile.h"
+ 
+ #ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
+@@ -692,6 +694,16 @@ void MenuBar::AddHelpMenu()
+     help_menu->addAction(tr("&Check for Updates..."), this, &MenuBar::InstallUpdateManually);
+   }
+ 
++  if (ForkUpdate::IsSupported())
++  {
++    help_menu->addSeparator();
++
++    help_menu->addAction(tr("&Check for Updates..."), this,
++                         [this] { ForkUpdater::CheckForUpdate(parentWidget()); });
++    help_menu->addAction(tr("Check for &Official Dolphin Release..."), this,
++                         [this] { ForkUpdater::CheckForOfficialRelease(parentWidget()); });
++  }
++
+ #ifndef __APPLE__
+   help_menu->addSeparator();
+ #endif
+diff --git a/Source/Core/DolphinQt/Settings/GeneralPane.cpp b/Source/Core/DolphinQt/Settings/GeneralPane.cpp
+index 12a0ff9..3d50b7d 100644
+--- a/Source/Core/DolphinQt/Settings/GeneralPane.cpp
++++ b/Source/Core/DolphinQt/Settings/GeneralPane.cpp
+@@ -7,6 +7,7 @@
+ #include <QComboBox>
+ #include <QFormLayout>
+ #include <QGroupBox>
++#include <QHBoxLayout>
+ #include <QLabel>
+ #include <QPushButton>
+ #include <QSlider>
+@@ -25,11 +26,14 @@
+ #include "DolphinQt/Config/ToolTipControls/ToolTipCheckBox.h"
+ #include "DolphinQt/Config/ToolTipControls/ToolTipComboBox.h"
+ #include "DolphinQt/Config/ToolTipControls/ToolTipPushButton.h"
++#include "DolphinQt/ForkUpdater.h"
+ #include "DolphinQt/QtUtils/ModalMessageBox.h"
++#include "DolphinQt/QtUtils/NonDefaultQPushButton.h"
+ #include "DolphinQt/QtUtils/SignalBlocking.h"
+ #include "DolphinQt/Settings.h"
+ 
+ #include "UICommon/AutoUpdate.h"
++#include "UICommon/ForkUpdate.h"
+ #ifdef USE_DISCORD_PRESENCE
+ #include "UICommon/DiscordPresence.h"
+ #endif
+@@ -69,6 +73,9 @@ void GeneralPane::CreateLayout()
+   if (AutoUpdateChecker::SystemSupportsAutoUpdates())
+     CreateAutoUpdate();
+ 
++  if (ForkUpdate::IsSupported())
++    CreateForkUpdate();
++
+   CreateFallbackRegion();
+ 
+ #if defined(USE_ANALYTICS) && USE_ANALYTICS
+@@ -206,6 +213,24 @@ void GeneralPane::CreateAutoUpdate()
+   }
+ }
+ 
++void GeneralPane::CreateForkUpdate()
++{
++  auto* const group = new QGroupBox(tr("Updates"));
++  auto* const layout = new QHBoxLayout{group};
++  m_main_layout->addWidget(group);
++
++  auto* const update_button = new NonDefaultQPushButton(tr("Check for Updates"));
++  connect(update_button, &QPushButton::clicked, this,
++          [this] { ForkUpdater::CheckForUpdate(window()); });
++  layout->addWidget(update_button);
++
++  auto* const official_button =
++      new NonDefaultQPushButton(tr("Check for Official Dolphin Release"));
++  connect(official_button, &QPushButton::clicked, this,
++          [this] { ForkUpdater::CheckForOfficialRelease(window()); });
++  layout->addWidget(official_button);
++}
++
+ void GeneralPane::CreateFallbackRegion()
+ {
+   auto* fallback_region_group = new QGroupBox(tr("Fallback Region"));
+diff --git a/Source/Core/DolphinQt/Settings/GeneralPane.h b/Source/Core/DolphinQt/Settings/GeneralPane.h
+index 6b9354c..4ae3acc 100644
+--- a/Source/Core/DolphinQt/Settings/GeneralPane.h
++++ b/Source/Core/DolphinQt/Settings/GeneralPane.h
+@@ -40,6 +40,7 @@ private:
+   void ConnectLayout();
+   void CreateBasic();
+   void CreateAutoUpdate();
++  void CreateForkUpdate();
+   void CreateFallbackRegion();
+   void AddDescriptions();
+ 
+diff --git a/Source/Core/UICommon/CMakeLists.txt b/Source/Core/UICommon/CMakeLists.txt
+index e141eab..e240a7e 100644
+--- a/Source/Core/UICommon/CMakeLists.txt
++++ b/Source/Core/UICommon/CMakeLists.txt
+@@ -5,6 +5,8 @@ add_library(uicommon
+   CommandLineParse.h
+   DiscordPresence.cpp
+   DiscordPresence.h
++  ForkUpdate.cpp
++  ForkUpdate.h
+   GameFile.cpp
+   GameFile.h
+   GameFileCache.cpp
+@@ -21,6 +23,12 @@ add_library(uicommon
+   UICommon.h
+ )
+ 
++if(FORK_RELEASE)
++  set_source_files_properties(ForkUpdate.cpp PROPERTIES COMPILE_DEFINITIONS
++    "FORK_REPOSITORY=\"${FORK_REPOSITORY}\";FORK_RELEASE=\"${FORK_RELEASE}\";FORK_DOLPHIN_VERSION=\"${FORK_DOLPHIN_VERSION}\""
++  )
++endif()
++
+ target_link_libraries(uicommon
+ PUBLIC
+   common
+diff --git a/Source/Core/UICommon/ForkUpdate.cpp b/Source/Core/UICommon/ForkUpdate.cpp
+new file mode 100644
+index 0000000..d6fcce7
+--- /dev/null
++++ b/Source/Core/UICommon/ForkUpdate.cpp
+@@ -0,0 +1,196 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "UICommon/ForkUpdate.h"
++
++#include <algorithm>
++#include <chrono>
++
++#include <fmt/format.h>
++#include <picojson.h>
++
++#include "Common/CommonPaths.h"
++#include "Common/FileUtil.h"
++#include "Common/HttpRequest.h"
++#include "Common/Logging/Log.h"
++#include "Common/StringUtil.h"
++
++#ifdef _WIN32
++#include <windows.h>
++#include "Common/CommonFuncs.h"
++#endif
++
++// Set by CMake for release builds.
++#ifndef FORK_REPOSITORY
++#define FORK_REPOSITORY ""
++#endif
++#ifndef FORK_RELEASE
++#define FORK_RELEASE ""
++#endif
++#ifndef FORK_DOLPHIN_VERSION
++#define FORK_DOLPHIN_VERSION ""
++#endif
++
++namespace ForkUpdate
++{
++namespace
++{
++constexpr std::string_view PACKAGE_SUFFIX = "-windows-x64.zip";
++constexpr std::string_view SHA256_PREFIX = "sha256:";
++
++std::optional<std::string> GetFromGitHub(const std::string& path)
++{
++  Common::HttpRequest req{std::chrono::seconds{10}};
++  req.FollowRedirects(5);
++  // GitHub refuses requests that have no user agent.
++  const auto response = req.Get("https://api.github.com/repos/" + path,
++                                {{"User-Agent", "better-dolphin"},
++                                 {"Accept", "application/vnd.github+json"}});
++  if (!response)
++    return std::nullopt;
++  return std::string(response->begin(), response->end());
++}
++
++std::string GetString(const picojson::value& value, const std::string& key)
++{
++  if (!value.is<picojson::object>())
++    return {};
++  const picojson::value& member = value.get(key);
++  return member.is<std::string>() ? member.get<std::string>() : std::string{};
++}
++
++// Official releases are tagged YYMM, plus a letter for hotfixes. Sorts correctly as text.
++bool IsOfficialVersion(std::string_view tag)
++{
++  if (tag.size() != 4 && tag.size() != 5)
++    return false;
++  return std::ranges::all_of(tag.substr(0, 4), [](char c) { return c >= '0' && c <= '9'; }) &&
++         (tag.size() == 4 || (tag[4] >= 'a' && tag[4] <= 'z'));
++}
++}  // namespace
++
++bool IsSupported()
++{
++  return !GetCurrentRelease().empty();
++}
++
++std::string GetCurrentRelease()
++{
++  return FORK_RELEASE;
++}
++
++std::string GetOfficialVersion()
++{
++  return FORK_DOLPHIN_VERSION;
++}
++
++std::string GetReleasesPage()
++{
++  return "https://github.com/" FORK_REPOSITORY "/releases";
++}
++
++std::optional<Package> ParseLatestRelease(std::string_view json)
++{
++  picojson::value root;
++  if (!picojson::parse(root, std::string(json)).empty())
++    return std::nullopt;
++
++  Package package{.release = GetString(root, "tag_name")};
++  if (package.release.empty() || !root.get("assets").is<picojson::array>())
++    return std::nullopt;
++
++  for (const picojson::value& asset : root.get("assets").get<picojson::array>())
++  {
++    if (!GetString(asset, "name").ends_with(PACKAGE_SUFFIX))
++      continue;
++
++    package.url = GetString(asset, "browser_download_url");
++    const std::string digest = GetString(asset, "digest");
++    if (!package.url.starts_with("https://github.com/") || !digest.starts_with(SHA256_PREFIX))
++      return std::nullopt;
++    package.sha256 = digest.substr(SHA256_PREFIX.size());
++    return package;
++  }
++  return std::nullopt;
++}
++
++std::optional<std::string> ParseNewestOfficialVersion(std::string_view json)
++{
++  picojson::value root;
++  if (!picojson::parse(root, std::string(json)).empty() || !root.is<picojson::array>())
++    return std::nullopt;
++
++  constexpr std::string_view TAG_PREFIX = "refs/tags/";
++  std::string newest;
++  for (const picojson::value& entry : root.get<picojson::array>())
++  {
++    const std::string ref = GetString(entry, "ref");
++    if (!ref.starts_with(TAG_PREFIX))
++      continue;
++    const std::string tag = ref.substr(TAG_PREFIX.size());
++    if (IsOfficialVersion(tag))
++      newest = std::max(newest, tag);
++  }
++  if (newest.empty())
++    return std::nullopt;
++  return newest;
++}
++
++CheckResult CheckForUpdate()
++{
++  const auto json = GetFromGitHub(FORK_REPOSITORY "/releases/latest");
++  if (!json)
++    return {};
++  const auto package = ParseLatestRelease(*json);
++  if (!package)
++  {
++    ERROR_LOG_FMT(COMMON, "Could not make sense of the latest release: {}", *json);
++    return {};
++  }
++  const bool is_current = package->release == GetCurrentRelease();
++  return {is_current ? Status::UpToDate : Status::Available, *package};
++}
++
++OfficialResult CheckForOfficialRelease()
++{
++  const auto json = GetFromGitHub("dolphin-emu/dolphin/git/matching-refs/tags");
++  if (!json)
++    return {};
++  const auto newest = ParseNewestOfficialVersion(*json);
++  if (!newest)
++  {
++    ERROR_LOG_FMT(COMMON, "Could not find an official release in: {}", *json);
++    return {};
++  }
++  return {*newest > GetOfficialVersion() ? Status::Available : Status::UpToDate, *newest};
++}
++
++bool StartUpdater(const Package& package, bool restart_after_update)
++{
++#ifdef _WIN32
++  const std::string updater = File::GetExeDirectory() + DIR_SEP + "Updater.exe";
++  std::string command_line = fmt::format(
++      "\"{}\" \"--package-url={}\" \"--package-sha256={}\" \"--install-base-path={}\" "
++      "\"--log-file={}\" \"--parent-pid={}\"",
++      updater, package.url, package.sha256, File::GetExeDirectory(),
++      File::GetUserPath(D_LOGS_IDX) + "Updater.log", GetCurrentProcessId());
++  if (restart_after_update)
++    command_line += fmt::format(" \"--binary-to-restart={}\"", File::GetExePath());
++
++  STARTUPINFOW startup_info{.cb = sizeof(startup_info)};
++  startup_info.dwFlags = STARTF_FORCEOFFFEEDBACK;  // No hourglass cursor.
++  PROCESS_INFORMATION process_info;
++  if (!CreateProcessW(UTF8ToWString(updater).c_str(), UTF8ToWString(command_line).data(), nullptr,
++                      nullptr, FALSE, 0, nullptr, nullptr, &startup_info, &process_info))
++  {
++    ERROR_LOG_FMT(COMMON, "Could not start the updater: {}", Common::GetLastErrorString());
++    return false;
++  }
++  CloseHandle(process_info.hThread);
++  CloseHandle(process_info.hProcess);
++  return true;
++#else
++  return false;
++#endif
++}
++}  // namespace ForkUpdate
+diff --git a/Source/Core/UICommon/ForkUpdate.h b/Source/Core/UICommon/ForkUpdate.h
+new file mode 100644
+index 0000000..457d716
+--- /dev/null
++++ b/Source/Core/UICommon/ForkUpdate.h
+@@ -0,0 +1,62 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++// Updates for this modified version of Dolphin, which come from its own GitHub releases instead of
++// Dolphin's update server. Official Dolphin releases are only looked up, never installed, because
++// installing one would replace this version.
++namespace ForkUpdate
++{
++enum class Status
++{
++  Failed,
++  UpToDate,
++  Available,
++};
++
++struct Package
++{
++  // Release tag, for example dolphin-2612-14d7a96c.
++  std::string release;
++  std::string url;
++  // Lowercase hex.
++  std::string sha256;
++};
++
++struct CheckResult
++{
++  Status status = Status::Failed;
++  Package package;
++};
++
++struct OfficialResult
++{
++  Status status = Status::Failed;
++  // Newest official release, for example 2612a.
++  std::string version;
++};
++
++// False for builds that were not made as a release, as those don't know what they are.
++bool IsSupported();
++// The release that this build was published as.
++std::string GetCurrentRelease();
++// The official Dolphin release that this build is based on.
++std::string GetOfficialVersion();
++std::string GetReleasesPage();
++
++// These two block on the network.
++CheckResult CheckForUpdate();
++OfficialResult CheckForOfficialRelease();
++
++// Starts the updater, which waits for this process to exit before it does anything.
++bool StartUpdater(const Package& package, bool restart_after_update);
++
++// Parsing of GitHub's replies.
++std::optional<Package> ParseLatestRelease(std::string_view json);
++std::optional<std::string> ParseNewestOfficialVersion(std::string_view json);
++}  // namespace ForkUpdate
+diff --git a/Source/Core/UpdaterCommon/UpdaterCommon.cpp b/Source/Core/UpdaterCommon/UpdaterCommon.cpp
+index f40fb88..5d09cb8 100644
+--- a/Source/Core/UpdaterCommon/UpdaterCommon.cpp
++++ b/Source/Core/UpdaterCommon/UpdaterCommon.cpp
+@@ -13,6 +13,10 @@
+ #include <fmt/format.h>
+ #include <mbedtls/base64.h>
+ #include <mbedtls/sha256.h>
++#include <mz.h>
++#include <mz_strm.h>
++#include <mz_zip.h>
++#include <mz_zip_rw.h>
+ #include <zlib.h>
+ 
+ #ifdef _WIN32
+@@ -22,6 +26,7 @@
+ #include "Common/FileUtil.h"
+ #include "Common/HttpRequest.h"
+ #include "Common/IOFile.h"
++#include "Common/MinizipUtil.h"
+ #include "Common/ScopeGuard.h"
+ #include "Common/StringUtil.h"
+ #include "UpdaterCommon/Platform.h"
+@@ -606,8 +611,118 @@ static std::optional<Manifest> FetchAndParseManifest(const std::string& url)
+   return ParseManifest(decompressed);
+ }
+ 
++// Lists every file of a package with its hash, in the format of a manifest without signatures. It
++// is part of the package, so that the next update knows which files are no longer needed.
++static constexpr char PACKAGE_FILE_LIST[] = "installed-files.txt";
++
++static bool IsSafePackagePath(std::string_view path)
++{
++  if (path.empty() || path.front() == '/' || path.find_first_of(":\t\n") != path.npos)
++    return false;
++  const std::vector<std::string> parts = SplitString(std::string(path), '/');
++  return std::ranges::none_of(
++      parts, [](const std::string& part) { return part.empty() || part == "." || part == ".."; });
++}
++
++// Downloads a zip that has the whole install in one folder. Writes each file to temp_path, named by
++// its hash like DownloadContent does, and returns the list of files.
++static std::optional<Manifest> DownloadPackage(const std::string& url, const std::string& sha256,
++                                               const std::string& temp_path)
++{
++  UI::SetDescription("Downloading the update...");
++  UI::SetCurrentMarquee(false);
++  Common::HttpRequest req(std::chrono::seconds(30), ProgressCallback);
++  req.FollowRedirects(5);
++  auto package = req.Get(url, {{"User-Agent", "better-dolphin"}});
++  if (!package)
++  {
++    LogToFile("Package download failed.\n");
++    return {};
++  }
++
++  UI::SetCurrentMarquee(true);
++  UI::SetDescription("Verifying the update...");
++  std::array<u8, 32> hash;
++  mbedtls_sha256_ret(package->data(), package->size(), hash.data(), false);
++  if (HexEncode(hash.data(), hash.size()) != sha256)
++  {
++    LogToFile("The package does not have the expected hash.\n");
++    return {};
++  }
++
++  void* reader = mz_zip_reader_create();
++  if (!reader)
++    return {};
++  Common::ScopeGuard reader_guard{[&] { mz_zip_reader_delete(&reader); }};
++  if (mz_zip_reader_open_buffer(reader, package->data(), static_cast<s32>(package->size()), 0) !=
++          MZ_OK ||
++      mz_zip_reader_goto_first_entry(reader) != MZ_OK)
++  {
++    LogToFile("The package is not a valid zip.\n");
++    return {};
++  }
++
++  Manifest manifest;
++  s32 result = MZ_OK;
++  for (; result == MZ_OK; result = mz_zip_reader_goto_next_entry(reader))
++  {
++    if (mz_zip_reader_entry_is_dir(reader) == MZ_OK)
++      continue;
++
++    mz_zip_file* info = nullptr;
++    if (mz_zip_reader_entry_get_info(reader, &info) != MZ_OK)
++      return {};
++    const std::string full_name = ReplaceAll(info->filename, "\\", "/");
++    const std::string filename = full_name.substr(full_name.find('/') + 1);
++    std::string contents(info->uncompressed_size, '\0');
++    if (!IsSafePackagePath(full_name) || !Common::ReadFileFromZip(reader, &contents))
++    {
++      LogToFile("Could not unpack %s.\n", full_name.c_str());
++      return {};
++    }
++
++    const Manifest::Hash contents_hash = ComputeHash(contents);
++    const std::string out =
++        temp_path + DIR_SEP + HexEncode(contents_hash.data(), contents_hash.size());
++    if (!File::Exists(out) && !File::WriteStringToFile(out, contents))
++    {
++      LogToFile("Could not write cache file %s.\n", out.c_str());
++      return {};
++    }
++    manifest.entries[filename] = contents_hash;
++  }
++  if (result != MZ_END_OF_LIST || !manifest.entries.contains(PACKAGE_FILE_LIST) ||
++      !manifest.entries.contains("Dolphin.exe"))
++  {
++    LogToFile("The package is incomplete.\n");
++    return {};
++  }
++  return manifest;
++}
++
++// Returns what the last package installed. Without the list, no file is deleted.
++static Manifest ReadInstalledFileList(const std::string& install_base_path)
++{
++  std::string contents;
++  if (!File::ReadFileToString(install_base_path + DIR_SEP + PACKAGE_FILE_LIST, contents))
++    return {};
++  std::optional<Manifest> manifest = ParseManifest(contents);
++  if (!manifest || !std::ranges::all_of(manifest->entries, [](const auto& entry) {
++        return IsSafePackagePath(entry.first);
++      }))
++  {
++    LogToFile("Ignoring the invalid list of installed files.\n");
++    return {};
++  }
++  manifest->entries[PACKAGE_FILE_LIST] = ComputeHash(contents);
++  return std::move(*manifest);
++}
++
+ struct Options
+ {
++  // Set to install a package. The manifest and content store URLs are not used then.
++  std::optional<std::string> package_url;
++  std::string package_sha256;
+   std::string this_manifest_url;
+   std::string next_manifest_url;
+   std::string content_store_url;
+@@ -617,6 +732,58 @@ struct Options
+   std::optional<std::string> log_file;
+ };
+ 
++static bool InstallPackage(const Options& opts)
++{
++  LogToFile("Package:       %s\n", opts.package_url->c_str());
++
++  const std::string temp_dir = File::CreateTempDir();
++  if (temp_dir.empty())
++  {
++    FatalError("Could not create temporary directory. Aborting.");
++    return false;
++  }
++  Common::ScopeGuard temp_dir_guard{[&] { File::DeleteDirRecursively(temp_dir); }};
++
++  const std::optional<Manifest> next_manifest =
++      DownloadPackage(*opts.package_url, opts.package_sha256, temp_dir);
++  if (!next_manifest)
++  {
++    FatalError("The download failed. Your current version was not changed.");
++    // Nothing was touched yet, so go back to the version that was running.
++    if (opts.binary_to_restart)
++      UI::LaunchApplication(*opts.binary_to_restart);
++    return false;
++  }
++
++  UI::SetDescription("Installing the update...");
++  TodoList todo = ComputeActionsToDo(ReadInstalledFileList(opts.install_base_path), *next_manifest);
++  // Dolphin.exe knows which version it is, and the list says which files still have to be replaced.
++  // They go last, so that an interrupted update is offered again and then finished.
++  std::ranges::stable_sort(todo.to_update, {}, [](const TodoList::UpdateOp& op) {
++    return op.filename == PACKAGE_FILE_LIST ? 2 : op.filename == "Dolphin.exe" ? 1 : 0;
++  });
++  todo.Log();
++
++  if (!PlatformVersionCheck(todo.to_update, opts.install_base_path, temp_dir) ||
++      !UpdateFiles(todo.to_update, opts.install_base_path, temp_dir) ||
++      !DeleteObsoleteFiles(todo.to_delete, opts.install_base_path))
++  {
++    FatalError("Some files could not be replaced.");
++    return false;
++  }
++
++  UI::SetCurrentMarquee(false);
++  UI::SetTotalMarquee(false);
++  UI::SetCurrentProgress(1, 1);
++  UI::SetTotalProgress(1, 1);
++  UI::SetDescription("Done!");
++  UI::Sleep(1);
++
++  if (opts.binary_to_restart)
++    UI::LaunchApplication(*opts.binary_to_restart);
++  return true;
++}
++
+ static std::optional<Options> ParseCommandLine(std::vector<std::string>& args)
+ {
+   using optparse::OptionParser;
+@@ -624,6 +791,14 @@ static std::optional<Options> ParseCommandLine(std::vector<std::string>& args)
+   OptionParser parser =
+       OptionParser().prog("Dolphin Updater").description("Dolphin Updater binary");
+ 
++  parser.add_option("--package-url")
++      .dest("package-url")
++      .help("URL of a zip with the version to install. Replaces the manifests and content store.")
++      .metavar("URL");
++  parser.add_option("--package-sha256")
++      .dest("package-sha256")
++      .help("SHA-256 of the zip, in lowercase hex.")
++      .metavar("HASH");
+   parser.add_option("--this-manifest-url")
+       .dest("this-manifest-url")
+       .help("URL to the update manifest for the currently installed version.")
+@@ -662,6 +837,8 @@ static std::optional<Options> ParseCommandLine(std::vector<std::string>& args)
+   // Required arguments.
+   std::vector<std::string> required{"this-manifest-url", "next-manifest-url", "content-store-url",
+                                     "install-base-path"};
++  if (options.is_set("package-url"))
++    required = {"package-sha256", "install-base-path"};
+   for (const auto& req : required)
+   {
+     if (!options.is_set(req))
+@@ -670,6 +847,9 @@ static std::optional<Options> ParseCommandLine(std::vector<std::string>& args)
+       return {};
+     }
+   }
++  if (options.is_set("package-url"))
++    opts.package_url = options["package-url"];
++  opts.package_sha256 = options["package-sha256"];
+   opts.this_manifest_url = options["this-manifest-url"];
+   opts.next_manifest_url = options["next-manifest-url"];
+   opts.content_store_url = options["content-store-url"];
+@@ -732,6 +912,9 @@ bool RunUpdater(std::vector<std::string> args)
+ 
+   UI::SetVisible(true);
+ 
++  if (opts.package_url)
++    return InstallPackage(opts);
++
+   UI::SetDescription("Fetching and parsing manifests...");
+ 
+   Manifest this_manifest, next_manifest;
+diff --git a/Source/Core/WinUpdater/CMakeLists.txt b/Source/Core/WinUpdater/CMakeLists.txt
+index 23135d7..5e68941 100644
+--- a/Source/Core/WinUpdater/CMakeLists.txt
++++ b/Source/Core/WinUpdater/CMakeLists.txt
+@@ -14,6 +14,10 @@ target_link_libraries(winupdater PRIVATE
+ 
+ set_target_properties(winupdater PROPERTIES OUTPUT_NAME "Updater")
+ 
++if(FORK_RELEASE)
++  target_compile_definitions(winupdater PRIVATE FORK_REPOSITORY="${FORK_REPOSITORY}")
++endif()
++
+ if(MSVC)
+   # Add precompiled header
+   target_link_libraries(winupdater PRIVATE use_pch)
+diff --git a/Source/Core/WinUpdater/WinUI.cpp b/Source/Core/WinUpdater/WinUI.cpp
+index 0a92172..4b62f5a 100644
+--- a/Source/Core/WinUpdater/WinUI.cpp
++++ b/Source/Core/WinUpdater/WinUI.cpp
+@@ -181,11 +181,20 @@ void ResetCurrentProgress()
+ 
+ void Error(const std::string& text)
+ {
++#ifdef FORK_REPOSITORY
++  // Installing an official build over this one would remove everything that was added to it.
++  auto message = L"The update could not be installed:\n" + UTF8ToWString(text) +
++                 L"\n\nYou can try again later, or download the newest version from "
++                 L"https://github.com/" +
++                 UTF8ToWString(FORK_REPOSITORY) +
++                 L"/releases and extract it over your existing copy.";
++#else
+   auto message = L"A fatal error occurred and the updater cannot continue:\n " +
+                  UTF8ToWString(text) + L"\n" +
+                  L"If the issue persists, please manually download the latest version from "
+                  L"dolphin-emu.org/download and extract it overtop your existing installation.\n" +
+                  L"Also consider filing a bug at bugs.dolphin-emu.org/projects/emulator";
++#endif
+ 
+   MessageBox(nullptr, message.c_str(), L"Error", MB_ICONERROR);
+ 
+-- 
+2.43.0
+
