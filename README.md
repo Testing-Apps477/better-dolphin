@@ -2,8 +2,13 @@
 
 Current Dolphin plus a small set of changes, kept as patches in `patches/`.
 
-- **Build:** GitHub builds a Windows version whenever the patches change. Download the zip from **Releases**, extract it and run `Dolphin.exe`.
-- **Dolphin updates:** every Monday, GitHub checks for a new Dolphin release, applies the patches to it and publishes a new build. If Dolphin changed the same code, the run fails and the patches need a fix. To check right away, use *Actions > Build Dolphin > Run workflow*.
+- **Build:** GitHub builds a Windows version whenever the patches change and publishes it under **Releases**. Download the zip once, extract it and run `Dolphin.exe`.
+- **Updating:** in Dolphin, use *Help > Check for Updates*. It downloads the newest build from Releases, installs it and restarts Dolphin. The same button is in *Settings > General*. Your settings, saves and texture packs are kept.
+- **Official Dolphin releases:** *Help > Check for Official Dolphin Release* only tells you whether there is one that this version doesn't include yet. It never installs it, because that would replace this version.
+
+## Adding a new official release
+
+`DOLPHIN_VERSION` holds the official release that the patches go on top of. Change it in a pull request. GitHub then applies the patches, builds and runs the tests. If Dolphin changed the same code, the run stops and lists the files, and the patches need a fix. Merging publishes the build, which *Check for Updates* then finds.
 
 ## Using it
 

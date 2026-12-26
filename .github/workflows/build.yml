@@ -1,22 +1,20 @@
 name: Build Dolphin
 
+# Which official Dolphin release this builds is set in DOLPHIN_VERSION. New official releases are not
+# picked up on their own: change that file, and the patches if they no longer apply.
 on:
   push:
     branches: [main]
-    paths: ["patches/**", ".github/workflows/build.yml"]
-  schedule:
-    - cron: "17 9 * * 1"   # every Monday: has Dolphin made a new release?
+    paths: ["patches/**", "tests/**", "DOLPHIN_VERSION", ".github/workflows/build.yml"]
+  pull_request:   # builds and tests, but doesn't publish
+    paths: ["patches/**", "tests/**", "DOLPHIN_VERSION", ".github/workflows/build.yml"]
   workflow_dispatch:
-    inputs:
-      dolphin_tag:
-        description: "Dolphin release to build (empty = newest)"
-        default: ""
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-dolphin
+  group: build-dolphin-${{ github.event.pull_request.number || github.ref }}
 
 jobs:
   check:
@@ -31,21 +29,15 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          WANTED: ${{ inputs.dolphin_tag }}
         run: |
           set -euo pipefail
-          tag="$WANTED"
-          if [ -z "$tag" ]; then
-            # Stable releases are tagged YYMM, with a letter for hotfixes (2512a).
-            tag=$(git ls-remote --tags --refs https://github.com/dolphin-emu/dolphin.git \
-              | sed 's|.*refs/tags/||' | grep -E '^[0-9]{4}[a-z]?$' | LC_ALL=C sort | tail -n 1)
-          fi
+          tag=$(tr -d "[:space:]" < DOLPHIN_VERSION)
           [[ "$tag" =~ ^[0-9]{4}[a-z]?$ ]] || { echo "Not a Dolphin release: $tag"; exit 1; }
           patches=$(cat patches/*.patch | sha256sum | cut -c1-8)
           release="dolphin-$tag-$patches"
           needed=true
-          if gh release view "$release" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then needed=false; fi
-          echo "Newest Dolphin: $tag, release name: $release, build needed: $needed"
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] && gh release view "$release" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then needed=false; fi
+          echo "Dolphin: $tag, release name: $release, build needed: $needed"
           { echo "tag=$tag"; echo "release=$release"; echo "needed=$needed"; } >> "$GITHUB_OUTPUT"
 
   windows:
@@ -79,7 +71,7 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
           call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           cd dolphin
-          cmake --preset ninja-release-x64 -DENABLE_AUTOUPDATE=OFF -DENABLE_ANALYTICS=OFF || exit /b 1
+          cmake --preset ninja-release-x64 -DENABLE_AUTOUPDATE=OFF -DENABLE_ANALYTICS=OFF "-DFORK_REPOSITORY=%GITHUB_REPOSITORY%" "-DFORK_RELEASE=%RELEASE%" "-DFORK_DOLPHIN_VERSION=%TAG%" || exit /b 1
           cmake --build build/release/x64 || exit /b 1
 
       - name: Run Dolphin's unit tests
@@ -96,9 +88,21 @@ jobs:
           # robocopy copies what links point to, so the folder works on any PC.
           robocopy dolphin\build\release\x64\Binaries "Dolphin-x64" /E /XF *.pdb *.lib *.exp tests.exe /XD Tests /NFL /NDL
           if ($LASTEXITCODE -ge 8) { exit 1 }
-          if (!(Test-Path "Dolphin-x64\Dolphin.exe") -or !(Test-Path "Dolphin-x64\Sys\GameSettings")) { throw "Package is incomplete" }
+          if (!(Test-Path "Dolphin-x64\Dolphin.exe") -or !(Test-Path "Dolphin-x64\Updater.exe") -or !(Test-Path "Dolphin-x64\Sys\GameSettings")) { throw "Package is incomplete" }
+          # The updater uses this list to remove files that a later version no longer has.
+          $root = (Get-Item "Dolphin-x64").FullName
+          $list = Get-ChildItem $root -Recurse -File | ForEach-Object {
+            $name = $_.FullName.Substring($root.Length + 1).Replace("\", "/")
+            "$name`t$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower().Substring(0, 32))`n"
+          }
+          [IO.File]::WriteAllText("$root\installed-files.txt", -join $list)
           Compress-Archive -Path "Dolphin-x64" -DestinationPath "$env:RELEASE-windows-x64.zip"
           exit 0
+
+      - name: Test the updater
+        shell: pwsh
+        timeout-minutes: 10
+        run: ./ours/tests/test-updater.ps1 -PackageFolder Dolphin-x64 -Zip "$env:RELEASE-windows-x64.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -107,10 +111,11 @@ jobs:
           compression-level: 0
 
       - name: Publish to this repository's releases
+        if: github.event_name != 'pull_request'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$RELEASE" "$RELEASE-windows-x64.zip" --repo "$GITHUB_REPOSITORY" \
+          gh release create "$RELEASE" "$RELEASE-windows-x64.zip" --repo "$GITHUB_REPOSITORY" --latest \
             --title "Dolphin $TAG with our changes" \
             --notes "Dolphin $TAG plus the patches in this repository. Download the zip, extract it, and run Dolphin.exe."
