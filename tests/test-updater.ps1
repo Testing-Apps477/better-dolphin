@@ -17,19 +17,25 @@ function Get-ListLine($name) {
   "$name`t$hash"
 }
 
-# Files that differ in the older version. The last one is not in the new version any more.
+# Files that differ in the older version, one that the user edited as well, and one that is not in
+# the new version any more.
 $changed = "Dolphin.exe", "Updater.exe", "Sys/GameSettings/GZL.ini"
 $changed | ForEach-Object { Add-Junk (Join-Path $install $_) }
+$edited = "Sys/GameSettings/GZ2.ini"
+$lines_edited = "$edited`t" + "0" * 32
+Add-Junk (Join-Path $install $edited)
 Set-Content (Join-Path $install "Sys/removed.txt") "no longer used"
 $listPath = Join-Path $install "installed-files.txt"
-$lines = Get-Content $listPath | Where-Object { $_.Split("`t")[0] -notin $changed }
+$lines = Get-Content $listPath | Where-Object { $_.Split("`t")[0] -notin ($changed + $edited) }
 $lines += ($changed + "Sys/removed.txt") | ForEach-Object { Get-ListLine $_ }
+$lines += $lines_edited
 [IO.File]::WriteAllText($listPath, ($lines -join "`n") + "`n")
 
 # Things that belong to the user and must survive.
 New-Item (Join-Path $install "User/Config") -ItemType Directory -Force | Out-Null
 Set-Content (Join-Path $install "User/Config/Dolphin.ini") "my settings"
-Add-Junk (Join-Path $install "Sys/GameSettings/GZ2.ini")
+$kept = "Sys\GameSettings\GAL.ini"   # edited by the user, but the same in both versions
+Add-Junk (Join-Path $install $kept)
 
 $zipFile = Get-Item $Zip
 $sha = (Get-FileHash $zipFile -Algorithm SHA256).Hash.ToLower()
@@ -55,10 +61,12 @@ try {
 $root = (Get-Item $PackageFolder).FullName
 foreach ($file in Get-ChildItem $root -Recurse -File) {
   $name = $file.FullName.Substring($root.Length + 1)
+  if ($name -eq $kept) { continue }
   if ((Get-FileHash $file).Hash -ne (Get-FileHash (Join-Path $install $name)).Hash) { throw "$name was not updated" }
 }
 if (Test-Path (Join-Path $install "Sys/removed.txt")) { throw "The removed file is still there" }
 if ((Get-Content (Join-Path $install "User/Config/Dolphin.ini")) -ne "my settings") { throw "The user's settings changed" }
-if (!(Test-Path (Join-Path $install "Sys/GameSettings/GZ2.ini.bak"))) { throw "The user's edited file was not backed up" }
+if ((Get-FileHash (Join-Path $install $kept)).Hash -eq (Get-FileHash (Join-Path $root $kept)).Hash) { throw "The user's edit was lost" }
+if (!(Test-Path (Join-Path $install "$edited.bak"))) { throw "The user's edited file was not backed up" }
 Write-Host "The updater works."
 Remove-Item $work -Recurse -Force -ErrorAction Ignore

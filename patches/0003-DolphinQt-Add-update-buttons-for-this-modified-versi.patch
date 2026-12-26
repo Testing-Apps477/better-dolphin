@@ -1,4 +1,4 @@
-From 522b1f3e29db9ffd7cd9f3cd05379634f3b8cdc2 Mon Sep 17 00:00:00 2001
+From 4a5b42e8744d392188636b872cc4a20874507102 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 26 Dec 2026 21:55:12 +0000
 Subject: [PATCH] DolphinQt: Add update buttons for this modified version
@@ -670,7 +670,7 @@ index 0000000..457d716
 +std::optional<std::string> ParseNewestOfficialVersion(std::string_view json);
 +}  // namespace ForkUpdate
 diff --git a/Source/Core/UpdaterCommon/UpdaterCommon.cpp b/Source/Core/UpdaterCommon/UpdaterCommon.cpp
-index f40fb88..fc6cd5b 100644
+index f40fb88..5d09cb8 100644
 --- a/Source/Core/UpdaterCommon/UpdaterCommon.cpp
 +++ b/Source/Core/UpdaterCommon/UpdaterCommon.cpp
 @@ -13,6 +13,10 @@
@@ -696,8 +696,8 @@ index f40fb88..fc6cd5b 100644
    return ParseManifest(decompressed);
  }
  
-+// Lists every file of a package with its hash, in the format of a manifest without signatures. It is
-+// part of the package, so that the next update knows which files are no longer needed.
++// Lists every file of a package with its hash, in the format of a manifest without signatures. It
++// is part of the package, so that the next update knows which files are no longer needed.
 +static constexpr char PACKAGE_FILE_LIST[] = "installed-files.txt";
 +
 +static bool IsSafePackagePath(std::string_view path)
@@ -840,10 +840,10 @@ index f40fb88..fc6cd5b 100644
 +
 +  UI::SetDescription("Installing the update...");
 +  TodoList todo = ComputeActionsToDo(ReadInstalledFileList(opts.install_base_path), *next_manifest);
-+  // Dolphin.exe knows which version it is, so it goes last. If the update is interrupted, the old one
-+  // still finds the update and can finish it.
++  // Dolphin.exe knows which version it is, and the list says which files still have to be replaced.
++  // They go last, so that an interrupted update is offered again and then finished.
 +  std::ranges::stable_sort(todo.to_update, {}, [](const TodoList::UpdateOp& op) {
-+    return op.filename == "Dolphin.exe" ? 2 : op.filename == PACKAGE_FILE_LIST ? 1 : 0;
++    return op.filename == PACKAGE_FILE_LIST ? 2 : op.filename == "Dolphin.exe" ? 1 : 0;
 +  });
 +  todo.Log();
 +
