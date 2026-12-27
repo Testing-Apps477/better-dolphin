@@ -18,6 +18,14 @@ In *Graphics > Advanced*, turn on **Load Custom Textures** and **Load Material M
 
 In *Graphics > Enhancements*, under **Scene Effects**, turn on the effects that you want. At 100 %, **Surface Shine**, **Bloom**, **Vibrance** and **Vignette** use the same numbers as the settings that HenrikoMagnifico's packs come with for Ishiiruka, and **Sun Rays** come close to them. Those settings leave **Tone Mapping** off. If parts of a game are missing the effects, set *Apply* to *At the End of the Frame*. All of this can also be set for one game in its *Properties*.
 
+### Save states
+
+Each game has 999 save state slots. Existing save states keep working. Every state saved to a slot gets a small screenshot, a `.png` file next to it in the `StateSaves` folder, which is shown when you select the slot with a hotkey. Increasing and decreasing the slot with hotkeys goes up to the first slot after the last used one (at least up to slot 10) and then starts over. *Emulation > Select State Slot > Select Other Slot* goes to any slot.
+
+*Emulation > Empty Save State Slots* shows how much space the save states of the selected or running game take up, and deletes them after asking. It's also in the menu that opens when you right-click a game. Saves made inside the game are not touched.
+
+### Settings file
+
 Options in `GFX.ini`, section `[Settings]`:
 
 - `HiresMaterialMapsSpecular`: strength of the highlights in percent (100)
