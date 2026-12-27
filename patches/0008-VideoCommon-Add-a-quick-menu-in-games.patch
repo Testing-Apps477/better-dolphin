@@ -1,25 +1,27 @@
-From c1c1175274abdf8adc06a4cf702d08e4b1cc6637 Mon Sep 17 00:00:00 2001
+From ca75cf26dd34d951d34d3d49956aadc3536f1287 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 27 Dec 2026 20:47:38 +0000
-Subject: [PATCH] Add a quick menu in games
+Subject: [PATCH] VideoCommon: Add a quick menu in games
 
+A menu drawn over the paused game, opened with a hotkey and used with a
+controller or the keyboard.
 ---
  Source/Core/Core/HW/VideoInterface.cpp    |   5 +
- Source/Core/Core/HotkeyManager.cpp        |   2 +
+ Source/Core/Core/HotkeyManager.cpp        |   3 +
  Source/Core/Core/HotkeyManager.h          |   1 +
  Source/Core/Core/State.cpp                |   5 +
  Source/Core/Core/State.h                  |   2 +
- Source/Core/DolphinQt/HotkeyScheduler.cpp | 159 +++++
+ Source/Core/DolphinQt/HotkeyScheduler.cpp | 160 +++++
  Source/Core/DolphinQt/HotkeyScheduler.h   |   9 +
- Source/Core/DolphinQt/MainWindow.cpp      |   8 +-
+ Source/Core/DolphinQt/MainWindow.cpp      |  15 +-
  Source/Core/DolphinQt/MainWindow.h        |   1 +
  Source/Core/DolphinQt/RenderWidget.cpp    |  46 ++
  Source/Core/DolphinQt/RenderWidget.h      |   1 +
  Source/Core/VideoCommon/CMakeLists.txt    |   2 +
- Source/Core/VideoCommon/OnScreenUI.cpp    |   2 +
- Source/Core/VideoCommon/QuickMenu.cpp     | 725 ++++++++++++++++++++++
- Source/Core/VideoCommon/QuickMenu.h       |  68 ++
- 15 files changed, 1035 insertions(+), 1 deletion(-)
+ Source/Core/VideoCommon/OnScreenUI.cpp    |   3 +
+ Source/Core/VideoCommon/QuickMenu.cpp     | 836 ++++++++++++++++++++++
+ Source/Core/VideoCommon/QuickMenu.h       |  70 ++
+ 15 files changed, 1157 insertions(+), 2 deletions(-)
  create mode 100644 Source/Core/VideoCommon/QuickMenu.cpp
  create mode 100644 Source/Core/VideoCommon/QuickMenu.h
 
@@ -47,10 +49,10 @@ index 42e0f35..dff0599 100644
      si.UpdateDevices();
      m_half_line_of_next_si_poll += 2 * si.GetPollXLines();
 diff --git a/Source/Core/Core/HotkeyManager.cpp b/Source/Core/Core/HotkeyManager.cpp
-index cb65e24..ff9272c 100644
+index 9cdff86..d5de480 100644
 --- a/Source/Core/Core/HotkeyManager.cpp
 +++ b/Source/Core/Core/HotkeyManager.cpp
-@@ -36,6 +36,7 @@ constexpr std::array<const char*, NUM_HOTKEYS> s_hotkey_labels{{
+@@ -39,6 +39,7 @@ constexpr std::array<const char*, NUM_HOTKEYS> s_hotkey_labels{{
      _trans("Exit"),
      _trans("Unlock Cursor"),
      _trans("Center Mouse"),
@@ -58,7 +60,15 @@ index cb65e24..ff9272c 100644
      _trans("Activate NetPlay Chat"),
      _trans("Control NetPlay Golf Mode"),
  #ifdef USE_RETRO_ACHIEVEMENTS
-@@ -423,6 +424,7 @@ void HotkeyManager::LoadDefaults(const ControllerInterface& ciface)
+@@ -633,6 +634,7 @@ void HotkeyManager::LoadControllerDefaults(const ciface::Core::Device& device)
+   // Mostly the same buttons that RetroArch uses.
+   SetHotkeyExpression(HK_STOP, find_input({"Start", "Menu", "Options", "+"}));
+   SetHotkeyExpression(HK_PLAY_PAUSE, find_input({"Button S", "Button A", "A"}));
++  SetHotkeyExpression(HK_QUICK_MENU, find_input({"Button N", "Button Y", "HOME"}));
+   SetHotkeyExpression(HK_SCREENSHOT, find_input({"Button W", "Button X"}));
+   SetHotkeyExpression(HK_TOGGLE_THROTTLE, find_input({"Trigger R", "B"}));
+   SetHotkeyExpression(HK_LOAD_STATE_SLOT_SELECTED, find_input({"Shoulder L", "Bumper L", "1"}));
+@@ -665,6 +667,7 @@ void HotkeyManager::LoadKeyboardDefaults()
  #ifdef USE_RETRO_ACHIEVEMENTS
    set_key_expression(HK_OPEN_ACHIEVEMENTS, hotkey_string({"Alt", "A"}));
  #endif  // USE_RETRO_ACHIEVEMENTS
@@ -67,10 +77,10 @@ index cb65e24..ff9272c 100644
    set_key_expression(HK_STEP_OVER, hotkey_string({"Shift", "F10"}));
    set_key_expression(HK_STEP_OUT, hotkey_string({"Shift", "F11"}));
 diff --git a/Source/Core/Core/HotkeyManager.h b/Source/Core/Core/HotkeyManager.h
-index 34bfe38..ecde050 100644
+index 684c226..b9c27a8 100644
 --- a/Source/Core/Core/HotkeyManager.h
 +++ b/Source/Core/Core/HotkeyManager.h
-@@ -32,6 +32,7 @@ enum Hotkey
+@@ -34,6 +34,7 @@ enum Hotkey
    HK_EXIT,
    HK_UNLOCK_CURSOR,
    HK_CENTER_MOUSE,
@@ -79,10 +89,10 @@ index 34bfe38..ecde050 100644
    HK_REQUEST_GOLF_CONTROL,
  #ifdef USE_RETRO_ACHIEVEMENTS
 diff --git a/Source/Core/Core/State.cpp b/Source/Core/Core/State.cpp
-index a58ce74..f538c00 100644
+index d79af07..0a95a5d 100644
 --- a/Source/Core/Core/State.cpp
 +++ b/Source/Core/Core/State.cpp
-@@ -995,6 +995,11 @@ void SaveFirstSaved(Core::System& system)
+@@ -1220,6 +1220,11 @@ void SaveFirstSaved(Core::System& system)
  }
  
  // Load the last state before loading the state
@@ -95,10 +105,10 @@ index a58ce74..f538c00 100644
  {
    if (!CheckIfStateLoadIsAllowed(system))
 diff --git a/Source/Core/Core/State.h b/Source/Core/Core/State.h
-index e1bf338..8369d75 100644
+index af91b22..c0cc084 100644
 --- a/Source/Core/Core/State.h
 +++ b/Source/Core/Core/State.h
-@@ -113,6 +113,8 @@ void LoadLastSaved(Core::System& system, int i = 1);
+@@ -152,6 +152,8 @@ void LoadLastSaved(Core::System& system, int i = 1);
  void SaveFirstSaved(Core::System& system);
  void UndoSaveState(Core::System& system);
  void UndoLoadState(Core::System& system);
@@ -108,7 +118,7 @@ index e1bf338..8369d75 100644
  // for calling back into UI code without introducing a dependency on it in core
  using AfterLoadCallbackFunc = std::function<void()>;
 diff --git a/Source/Core/DolphinQt/HotkeyScheduler.cpp b/Source/Core/DolphinQt/HotkeyScheduler.cpp
-index 478454e..9a878f1 100644
+index abecaef..b0df27b 100644
 --- a/Source/Core/DolphinQt/HotkeyScheduler.cpp
 +++ b/Source/Core/DolphinQt/HotkeyScheduler.cpp
 @@ -4,6 +4,8 @@
@@ -136,7 +146,7 @@ index 478454e..9a878f1 100644
  #include "VideoCommon/VideoConfig.h"
  
  constexpr const char* DUBOIS_ALGORITHM_SHADER = "dubois";
-@@ -140,6 +144,156 @@ static void HandleFrameStepHotkeys()
+@@ -140,6 +144,157 @@ static void HandleFrameStepHotkeys()
    }
  }
  
@@ -180,7 +190,8 @@ index 478454e..9a878f1 100644
 +    Core::RunOnCPUThread(system, [] { ControlReference::SetInputGate(false); });
 +    Core::SetState(system, Core::State::Running);
 +
-+    // Keep the settings that were changed in the menu, even if Dolphin doesn't get to exit normally.
++    // Keep the settings that were changed in the menu, even if Dolphin doesn't get to exit
++    // normally.
 +    Config::Save();
 +  });
 +}
@@ -293,7 +304,7 @@ index 478454e..9a878f1 100644
  void HotkeyScheduler::Run()
  {
    Common::SetCurrentThreadName("HotkeyScheduler");
-@@ -166,11 +320,16 @@ void HotkeyScheduler::Run()
+@@ -169,11 +324,16 @@ void HotkeyScheduler::Run()
  
        HotkeyManagerEmu::GetStatus(false);
  
@@ -340,10 +351,18 @@ index 301d1c1..e7707d2 100644
    void CheckGBAHotkeys();
  
 diff --git a/Source/Core/DolphinQt/MainWindow.cpp b/Source/Core/DolphinQt/MainWindow.cpp
-index 64a166e..390a061 100644
+index 4c1f0a5..2cb52f3 100644
 --- a/Source/Core/DolphinQt/MainWindow.cpp
 +++ b/Source/Core/DolphinQt/MainWindow.cpp
-@@ -618,6 +618,12 @@ void MainWindow::ConnectHotkeys()
+@@ -134,6 +134,7 @@
+ #include "UICommon/UICommon.h"
+ 
+ #include "VideoCommon/NetPlayChatUI.h"
++#include "VideoCommon/QuickMenu.h"
+ 
+ #ifdef HAVE_XRANDR
+ #include "UICommon/X11Utils.h"
+@@ -618,6 +619,12 @@ void MainWindow::ConnectHotkeys()
    connect(m_hotkey_scheduler, &HotkeyScheduler::RefreshGameListHotkey, this,
            &MainWindow::RefreshGameList);
    connect(m_hotkey_scheduler, &HotkeyScheduler::StopHotkey, this, &MainWindow::RequestStop);
@@ -356,7 +375,7 @@ index 64a166e..390a061 100644
    connect(m_hotkey_scheduler, &HotkeyScheduler::ResetHotkey, this, &MainWindow::Reset);
    connect(m_hotkey_scheduler, &HotkeyScheduler::ScreenShotHotkey, this, &MainWindow::ScreenShot);
    connect(m_hotkey_scheduler, &HotkeyScheduler::FullScreenHotkey, this, &MainWindow::FullScreen);
-@@ -970,7 +976,7 @@ bool MainWindow::RequestStop()
+@@ -970,7 +977,7 @@ bool MainWindow::RequestStop()
    else
      FullScreen();
  
@@ -365,6 +384,19 @@ index 64a166e..390a061 100644
  #ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
    confirm_on_stop = confirm_on_stop || AchievementManager::GetInstance().CheckForModifications();
  #endif  // RC_CLIENT_SUPPORTS_RAINTEGRATION
+@@ -1575,7 +1582,11 @@ void MainWindow::StateSaveOldest()
+ void MainWindow::SetStateSlot(int slot)
+ {
+   Settings::Instance().SetStateSlot(slot);
+-  State::SelectSlot(slot);
++  // The quick menu shows the slot itself, so it doesn't need the message.
++  if (QuickMenu::IsOpen())
++    State::SetSelectedSlot(slot);
++  else
++    State::SelectSlot(slot);
+ }
+ 
+ void MainWindow::IncrementSelectedStateSlot()
 diff --git a/Source/Core/DolphinQt/MainWindow.h b/Source/Core/DolphinQt/MainWindow.h
 index c342dc0..e32980d 100644
 --- a/Source/Core/DolphinQt/MainWindow.h
@@ -474,7 +506,7 @@ index f4c5b2e..9ac49d0 100644
    RenderState.h
    Resources/CustomResourceManager.cpp
 diff --git a/Source/Core/VideoCommon/OnScreenUI.cpp b/Source/Core/VideoCommon/OnScreenUI.cpp
-index 209e96c..ff7a04b 100644
+index 209e96c..96ce28a 100644
 --- a/Source/Core/VideoCommon/OnScreenUI.cpp
 +++ b/Source/Core/VideoCommon/OnScreenUI.cpp
 @@ -27,6 +27,7 @@
@@ -485,7 +517,15 @@ index 209e96c..ff7a04b 100644
  #include "VideoCommon/Statistics.h"
  #include "VideoCommon/VertexManagerBase.h"
  #include "VideoCommon/VideoConfig.h"
-@@ -422,6 +423,7 @@ void OnScreenUI::Finalize()
+@@ -114,6 +115,7 @@ OnScreenUI::~OnScreenUI()
+   std::unique_lock<std::mutex> imgui_lock(m_imgui_mutex);
+ 
+   ImGui::EndFrame();
++  QuickMenu::ReleaseTextures();
+   ImPlot::DestroyContext();
+   ImGui::DestroyContext();
+   m_imgui_textures.clear();
+@@ -422,6 +424,7 @@ void OnScreenUI::Finalize()
    DrawDebugText();
    OSD::DrawMessages();
    DrawChallengesAndLeaderboards();
@@ -495,10 +535,10 @@ index 209e96c..ff7a04b 100644
    // Check for font changes
 diff --git a/Source/Core/VideoCommon/QuickMenu.cpp b/Source/Core/VideoCommon/QuickMenu.cpp
 new file mode 100644
-index 0000000..bf05946
+index 0000000..944aa40
 --- /dev/null
 +++ b/Source/Core/VideoCommon/QuickMenu.cpp
-@@ -0,0 +1,725 @@
+@@ -0,0 +1,836 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -510,6 +550,7 @@ index 0000000..bf05946
 +#include <chrono>
 +#include <cmath>
 +#include <functional>
++#include <memory>
 +#include <mutex>
 +#include <string>
 +#include <utility>
@@ -544,8 +585,12 @@ index 0000000..bf05946
 +#include "InputCommon/GCAdapter.h"
 +#include "InputCommon/GCPadStatus.h"
 +
++#include "VideoCommon/AbstractGfx.h"
++#include "VideoCommon/AbstractTexture.h"
 +#include "VideoCommon/AsyncRequests.h"
 +#include "VideoCommon/Present.h"
++#include "VideoCommon/RenderState.h"
++#include "VideoCommon/TextureConfig.h"
 +#include "VideoCommon/VideoConfig.h"
 +
 +namespace QuickMenu
@@ -556,6 +601,8 @@ index 0000000..bf05946
 +
 +constexpr auto REPEAT_DELAY = std::chrono::milliseconds{400};
 +constexpr auto REPEAT_INTERVAL = std::chrono::milliseconds{90};
++// A state may still be being written when the menu is opened.
++constexpr auto SLOT_REFRESH_INTERVAL = std::chrono::seconds{1};
 +
 +enum class Page
 +{
@@ -592,6 +639,10 @@ index 0000000..bf05946
 +  std::string hint;
 +  std::vector<RowView> rows;
 +  size_t selected = 0;
++  // The selected state slot, on the main page
++  bool has_slot = false;
++  std::string slot_title;
++  State::SlotPreview slot;
 +};
 +
 +std::atomic<bool> s_open = false;
@@ -613,7 +664,12 @@ index 0000000..bf05946
 +u32 s_previous_buttons = 0;
 +Clock::time_point s_next_repeat;
 +u32 s_slot = 0;
-+bool s_slot_used = false;
++State::SlotPreview s_slot_preview;
++Clock::time_point s_next_slot_refresh;
++
++// These are only used by the video thread.
++std::shared_ptr<const State::Screenshot> s_picture;
++std::unique_ptr<AbstractTexture> s_picture_texture;
 +
 +void ShowPage(Page page);
 +
@@ -672,15 +728,19 @@ index 0000000..bf05946
 +
 +Row ActionRow(std::string label, Action action, bool ask_first = false)
 +{
-+  return {.label = std::move(label), .confirm = [action] { return action; }, .ask_first = ask_first};
++  return {
++      .label = std::move(label), .confirm = [action] { return action; }, .ask_first = ask_first};
 +}
 +
 +Row PageRow(std::string label, Page page)
 +{
-+  return {.label = std::move(label), .value = [] { return std::string(">"); }, .confirm = [page] {
-+            ShowPage(page);
-+            return Action::None;
-+          }};
++  return {.label = std::move(label),
++          .value = [] { return std::string(">"); },
++          .confirm =
++              [page] {
++                ShowPage(page);
++                return Action::None;
++              }};
 +}
 +
 +std::vector<Row> CreateMainPage()
@@ -690,8 +750,8 @@ index 0000000..bf05946
 +  rows.push_back({.label = "State Slot",
 +                  .value =
 +                      [] {
-+                        return s_slot_used ? fmt::format("{}", s_slot) :
-+                                             fmt::format("{} (empty)", s_slot);
++                        return s_slot_preview.is_used ? fmt::format("{}", s_slot) :
++                                                        fmt::format("{} (empty)", s_slot);
 +                      },
 +                  .change =
 +                      [](int direction) {
@@ -699,7 +759,7 @@ index 0000000..bf05946
 +                      }});
 +  rows.push_back(ActionRow("Save State", Action::SaveState));
 +  rows.push_back(ActionRow("Load State", Action::LoadState));
-+  rows.back().enabled = [] { return s_slot_used; };
++  rows.back().enabled = [] { return s_slot_preview.is_used; };
 +  rows.push_back(ActionRow("Undo Load State", Action::UndoLoadState));
 +  rows.back().enabled = [] { return State::CanUndoLoadState(); };
 +  rows.push_back(PageRow("Graphics", Page::Graphics));
@@ -731,34 +791,33 @@ index 0000000..bf05946
 +std::vector<Row> CreateGraphicsPage()
 +{
 +  std::vector<Row> rows;
-+  rows.push_back(
-+      {.label = "Internal Resolution",
-+       .value =
-+           [] {
-+             const int scale = Config::Get(Config::GFX_EFB_SCALE);
-+             return scale == EFB_SCALE_AUTO_INTEGRAL ? "Auto" : fmt::format("{}x", scale);
-+           },
-+       .change =
-+           [](int direction) {
-+             const int scale = Config::Get(Config::GFX_EFB_SCALE);
-+             const int maximum = std::max(Config::Get(Config::GFX_MAX_EFB_SCALE), scale);
-+             Config::SetBaseOrCurrent(
-+                 Config::GFX_EFB_SCALE,
-+                 std::clamp(scale + direction, int(EFB_SCALE_AUTO_INTEGRAL), maximum));
-+             return Action::None;
-+           }});
-+  rows.push_back(
-+      {.label = "Aspect Ratio",
-+       .value = [] { return GetAspectRatioName(Config::Get(Config::GFX_ASPECT_RATIO)); },
-+       .change =
-+           [](int direction) {
-+             // The custom ones need numbers, which are entered in the settings window.
-+             constexpr int COUNT = int(AspectMode::Stretch) + 1;
-+             const int mode = int(Config::Get(Config::GFX_ASPECT_RATIO));
-+             const int new_mode = mode >= COUNT ? 0 : (mode + direction + COUNT) % COUNT;
-+             Config::SetBaseOrCurrent(Config::GFX_ASPECT_RATIO, AspectMode(new_mode));
-+             return Action::None;
-+           }});
++  rows.push_back({.label = "Internal Resolution",
++                  .value =
++                      [] {
++                        const int scale = Config::Get(Config::GFX_EFB_SCALE);
++                        return scale == EFB_SCALE_AUTO_INTEGRAL ? "Auto" :
++                                                                  fmt::format("{}x", scale);
++                      },
++                  .change =
++                      [](int direction) {
++                        const int scale = Config::Get(Config::GFX_EFB_SCALE);
++                        const int maximum = std::max(Config::Get(Config::GFX_MAX_EFB_SCALE), scale);
++                        Config::SetBaseOrCurrent(
++                            Config::GFX_EFB_SCALE,
++                            std::clamp(scale + direction, int(EFB_SCALE_AUTO_INTEGRAL), maximum));
++                        return Action::None;
++                      }});
++  rows.push_back({.label = "Aspect Ratio",
++                  .value = [] { return GetAspectRatioName(Config::Get(Config::GFX_ASPECT_RATIO)); },
++                  .change =
++                      [](int direction) {
++                        // The custom ones need numbers, which are entered in the settings window.
++                        constexpr int COUNT = int(AspectMode::Stretch) + 1;
++                        const int mode = int(Config::Get(Config::GFX_ASPECT_RATIO));
++                        const int new_mode = mode >= COUNT ? 0 : (mode + direction + COUNT) % COUNT;
++                        Config::SetBaseOrCurrent(Config::GFX_ASPECT_RATIO, AspectMode(new_mode));
++                        return Action::None;
++                      }});
 +  rows.push_back(ToggleRow("Custom Textures", Config::GFX_HIRES_TEXTURES));
 +  rows.push_back(ToggleRow("Material Maps", Config::GFX_HIRES_MATERIAL_MAPS));
 +  rows.push_back(EffectRow("Ambient Occlusion", Config::GFX_SCENE_OCCLUSION,
@@ -786,47 +845,46 @@ index 0000000..bf05946
 +    AudioCommon::ToggleMuteVolume(Core::System::GetInstance());
 +    return Action::None;
 +  };
-+  rows.push_back({.label = "Volume",
-+                  .value = [] { return fmt::format("{} %", Config::Get(Config::MAIN_AUDIO_VOLUME)); },
-+                  .change =
-+                      [](int direction) {
-+                        constexpr unsigned short STEP = 5;
-+                        auto& system = Core::System::GetInstance();
-+                        if (direction > 0)
-+                          AudioCommon::IncreaseVolume(system, STEP);
-+                        else
-+                          AudioCommon::DecreaseVolume(system, STEP);
-+                        return Action::None;
-+                      }});
++  rows.push_back(
++      {.label = "Volume",
++       .value = [] { return fmt::format("{} %", Config::Get(Config::MAIN_AUDIO_VOLUME)); },
++       .change =
++           [](int direction) {
++             constexpr unsigned short STEP = 5;
++             auto& system = Core::System::GetInstance();
++             if (direction > 0)
++               AudioCommon::IncreaseVolume(system, STEP);
++             else
++               AudioCommon::DecreaseVolume(system, STEP);
++             return Action::None;
++           }});
 +  rows.push_back({.label = "Mute",
 +                  .value = [] { return OnOff(Config::Get(Config::MAIN_AUDIO_MUTED)); },
 +                  .change = [toggle_mute](int) { return toggle_mute(); },
 +                  .confirm = toggle_mute});
 +  // Like the hotkeys, this only lasts until the game is closed.
-+  rows.push_back({.label = "Speed Limit",
-+                  .value =
-+                      [] {
-+                        const float speed = Config::Get(Config::MAIN_EMULATION_SPEED);
-+                        return speed <= 0.0f ? "None" :
-+                                               fmt::format("{} %", std::lround(speed * 100.0f));
-+                      },
-+                  .change =
-+                      [](int direction) {
-+                        // In steps of 10 %, with no limit after the highest one
-+                        constexpr int MAXIMUM = 30;
-+                        const float speed = Config::Get(Config::MAIN_EMULATION_SPEED);
-+                        const int current =
-+                            speed <= 0.0f ? MAXIMUM + 1 : int(std::lround(speed * 10.0f));
-+                        const int step = std::clamp(current + direction, 1, MAXIMUM + 1);
-+                        Config::SetCurrent(Config::MAIN_EMULATION_SPEED,
-+                                           step > MAXIMUM ? 0.0f : step / 10.0f);
-+                        return Action::None;
-+                      },
-+                  .confirm =
-+                      [] {
-+                        Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 1.0f);
-+                        return Action::None;
-+                      }});
++  rows.push_back(
++      {.label = "Speed Limit",
++       .value =
++           [] {
++             const float speed = Config::Get(Config::MAIN_EMULATION_SPEED);
++             return speed <= 0.0f ? "None" : fmt::format("{} %", std::lround(speed * 100.0f));
++           },
++       .change =
++           [](int direction) {
++             // In steps of 10 %, with no limit after the highest one
++             constexpr int MAXIMUM = 30;
++             const float speed = Config::Get(Config::MAIN_EMULATION_SPEED);
++             const int current = speed <= 0.0f ? MAXIMUM + 1 : int(std::lround(speed * 10.0f));
++             const int step = std::clamp(current + direction, 1, MAXIMUM + 1);
++             Config::SetCurrent(Config::MAIN_EMULATION_SPEED, step > MAXIMUM ? 0.0f : step / 10.0f);
++             return Action::None;
++           },
++       .confirm =
++           [] {
++             Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 1.0f);
++             return Action::None;
++           }});
 +  return rows;
 +}
 +
@@ -854,7 +912,8 @@ index 0000000..bf05946
 +void RefreshSlot()
 +{
 +  s_slot = State::GetSelectedSlot();
-+  s_slot_used = State::GetInfoStringOfSlot(s_slot, false) != "Empty";
++  s_slot_preview = State::GetSlotPreview(s_slot);
++  s_next_slot_refresh = Clock::now() + SLOT_REFRESH_INTERVAL;
 +}
 +
 +bool IsEnabled(const Row& row)
@@ -872,6 +931,9 @@ index 0000000..bf05946
 +    if (view.title.empty())
 +      view.title = "Quick Menu";
 +    view.hint = "A: Select    B: Resume";
++    view.has_slot = true;
++    view.slot_title = fmt::format("State Slot {}", s_slot);
++    view.slot = s_slot_preview;
 +    break;
 +  case Page::Graphics:
 +    view.title = "Graphics";
@@ -943,6 +1005,26 @@ index 0000000..bf05946
 +    return Action::None;
 +  default:
 +    return Action::None;
++  }
++}
++
++void UpdatePicture(std::shared_ptr<const State::Screenshot> picture)
++{
++  if (s_picture == picture)
++    return;
++
++  s_picture = std::move(picture);
++  s_picture_texture.reset();
++  if (!s_picture || s_picture->width == 0 || s_picture->height == 0)
++    return;
++
++  const TextureConfig config(s_picture->width, s_picture->height, 1, 1, 1,
++                             AbstractTextureFormat::RGBA8, 0, AbstractTextureType::Texture_2DArray);
++  s_picture_texture = g_gfx->CreateTexture(config, "Quick menu picture");
++  if (s_picture_texture)
++  {
++    s_picture_texture->Load(0, s_picture->width, s_picture->height, s_picture->width,
++                            s_picture->data.data(), s_picture->data.size());
 +  }
 +}
 +
@@ -1074,8 +1156,11 @@ index 0000000..bf05946
 +  const u32 pressed = held & ~s_previous_buttons;
 +  const bool changed = held != std::exchange(s_previous_buttons, held);
 +
-+  if (State::GetSelectedSlot() != s_slot)
++  if (State::GetSelectedSlot() != s_slot ||
++      (!s_slot_preview.screenshot && Clock::now() >= s_next_slot_refresh))
++  {
 +    RefreshSlot();
++  }
 +
 +  constexpr u32 REPEATING = BUTTON_UP | BUTTON_DOWN | BUTTON_LEFT | BUTTON_RIGHT;
 +  const auto now = Clock::now();
@@ -1141,10 +1226,19 @@ index 0000000..bf05946
 +  s_keys_held = 0;
 +}
 +
++void ReleaseTextures()
++{
++  s_picture_texture.reset();
++  s_picture.reset();
++}
++
 +void Draw()
 +{
 +  if (!s_open)
++  {
++    ReleaseTextures();
 +    return;
++  }
 +
 +  std::lock_guard lock(s_view_mutex);
 +  if (s_view.rows.empty())
@@ -1164,15 +1258,19 @@ index 0000000..bf05946
 +  const ImVec2 screen = ImGui::GetIO().DisplaySize;
 +
 +  // Everything is relative to the text, which is made to fit the window.
++  // The main page leaves room for the state slot next to it.
++  const float menu_columns = s_view.has_slot ? 20.0f : 24.0f;
++  const float slot_columns = s_view.has_slot ? 17.0f : 0.0f;
 +  const float line_count = static_cast<float>(s_view.rows.size()) * 1.5f + 7.0f;
 +  const float text_size =
-+      std::floor(std::max(std::min({screen.y / 28.0f, screen.y / line_count, screen.x / 26.0f}),
++      std::floor(std::max(std::min({screen.y / 28.0f, screen.y / line_count,
++                                    screen.x / (menu_columns + slot_columns + 1.0f)}),
 +                          8.0f));
 +  const float row_height = std::floor(text_size * 1.5f);
 +  const float padding = std::floor(text_size);
-+  const float width = std::min(text_size * 24.0f, screen.x);
++  const float width = std::min(text_size * menu_columns, screen.x);
 +  const float height = padding * 2.0f + text_size * 4.0f + row_height * s_view.rows.size();
-+  const ImVec2 top_left{std::floor((screen.x - width) / 2.0f),
++  const ImVec2 top_left{std::floor((screen.x - width - text_size * slot_columns) / 2.0f),
 +                        std::floor(std::max((screen.y - height) / 2.0f, 0.0f))};
 +  const float left = top_left.x + padding;
 +  const float right = top_left.x + width - padding;
@@ -1222,14 +1320,67 @@ index 0000000..bf05946
 +  draw_list->AddLine(ImVec2(left, y), ImVec2(right, y), LINE_COLOR);
 +  y += text_size * 0.5f;
 +  add_text(left, y, std::floor(text_size * 0.75f), HINT_COLOR, s_view.hint, right);
++
++  UpdatePicture(s_view.slot.screenshot);
++  if (!s_view.has_slot)
++    return;
++
++  const ImVec2 slot_top_left{top_left.x + width + text_size, top_left.y};
++  const float slot_width = std::floor(text_size * (slot_columns - 1.0f));
++  const float slot_left = slot_top_left.x + padding;
++  const float slot_right = slot_top_left.x + slot_width - padding;
++  const float picture_width = slot_right - slot_left;
++  // Screenshots differ in shape. This limit also leaves tall ones enough room.
++  const float picture_height =
++      s_picture_texture ?
++          std::min(picture_width * s_picture_texture->GetHeight() / s_picture_texture->GetWidth(),
++                   picture_width) :
++          std::floor(picture_width * 9.0f / 16.0f);
++  const float slot_height = padding * 2.0f + text_size * 3.2f + picture_height;
++
++  draw_list->AddRectFilled(slot_top_left,
++                           ImVec2(slot_top_left.x + slot_width, slot_top_left.y + slot_height),
++                           PANEL_COLOR, text_size * 0.4f);
++  y = slot_top_left.y + padding;
++  add_text(slot_left, y, text_size, TEXT_COLOR, s_view.slot_title, slot_right);
++  y = std::floor(y + text_size * 1.6f);
++  const ImVec2 picture_end{slot_right, y + picture_height};
++  if (s_picture_texture)
++  {
++    // Everything else is drawn with point sampling, which looks bad on a resized picture.
++    draw_list->AddCallback(
++        [](const ImDrawList*, const ImDrawCmd*) {
++          g_gfx->SetSamplerState(0, RenderState::GetLinearSamplerState());
++        },
++        nullptr);
++    draw_list->AddImage(*s_picture_texture, ImVec2(slot_left, y), picture_end);
++    draw_list->AddCallback(
++        [](const ImDrawList*, const ImDrawCmd*) {
++          g_gfx->SetSamplerState(0, RenderState::GetPointSamplerState());
++        },
++        nullptr);
++  }
++  else
++  {
++    draw_list->AddRectFilled(ImVec2(slot_left, y), picture_end, IM_COL32(0, 0, 0, 120));
++    if (s_view.slot.is_used)
++    {
++      const std::string text = "No screenshot";
++      add_text(slot_left + (picture_width - get_width(text, text_size)) / 2.0f,
++               y + (picture_height - text_size) / 2.0f, text_size, DISABLED_COLOR, text,
++               slot_right);
++    }
++  }
++  y = std::floor(picture_end.y + text_size * 0.5f);
++  add_text(slot_left, y, std::floor(text_size * 0.8f), HINT_COLOR, s_view.slot.info, slot_right);
 +}
 +}  // namespace QuickMenu
 diff --git a/Source/Core/VideoCommon/QuickMenu.h b/Source/Core/VideoCommon/QuickMenu.h
 new file mode 100644
-index 0000000..f403aba
+index 0000000..3a01a4b
 --- /dev/null
 +++ b/Source/Core/VideoCommon/QuickMenu.h
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,70 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1297,6 +1448,8 @@ index 0000000..f403aba
 +
 +// Called from the video thread, during an ImGui frame.
 +void Draw();
++// Has to be called before the graphics backend shuts down.
++void ReleaseTextures();
 +}  // namespace QuickMenu
 -- 
 2.43.0
