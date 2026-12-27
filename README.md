@@ -12,9 +12,11 @@ Current Dolphin plus a small set of changes, kept as patches in `patches/`.
 
 ## Using it
 
+Material maps can be smaller than their texture, as long as the size is exactly half of it, a quarter and so on, and the format is the same.
+
 In *Graphics > Advanced*, turn on **Load Custom Textures** and **Load Material Maps**. *Shader Compilation* on the *General* tab must not be set to *Exclusive Ubershaders*.
 
-In *Graphics > Enhancements*, under **Scene Effects**, turn on **Ambient Occlusion**, **Bloom** and **Tone Mapping** and set how strong they are. If parts of a game are missing the effects, set *Apply* to *At the End of the Frame*. All of this can also be set for one game in its *Properties*.
+In *Graphics > Enhancements*, under **Scene Effects**, turn on the effects that you want. At 100 %, **Surface Shine**, **Bloom**, **Vibrance** and **Vignette** use the same numbers as the settings that HenrikoMagnifico's packs come with for Ishiiruka, and **Sun Rays** come close to them. Those settings leave **Tone Mapping** off. If parts of a game are missing the effects, set *Apply* to *At the End of the Frame*. All of this can also be set for one game in its *Properties*.
 
 Options in `GFX.ini`, section `[Settings]`:
 

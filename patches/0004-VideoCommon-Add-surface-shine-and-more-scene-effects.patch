@@ -1,0 +1,1091 @@
+From f257087eeb5420788d16c297892ca68e2febf7b1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 04:20:54 +0000
+Subject: [PATCH] VideoCommon: Add surface shine and more scene effects
+
+Material maps can now be smaller than their texture, which most maps in
+existing packs are. Also adds sun rays, vibrance, vignette and highlights
+for all lit surfaces, and bases the bloom on a power instead of a
+threshold.
+---
+ Source/Core/Core/Config/GraphicsSettings.cpp  |  14 +-
+ Source/Core/Core/Config/GraphicsSettings.h    |   8 ++
+ .../Config/Graphics/EnhancementsWidget.cpp    |  20 +++
+ .../VideoCommon/Assets/CustomTextureData.h    |  13 +-
+ .../Assets/DirectFilesystemAssetLibrary.cpp   |   4 +-
+ .../VideoCommon/Assets/TextureAssetUtils.cpp  |  62 ++++++---
+ .../VideoCommon/Assets/TextureAssetUtils.h    |   8 +-
+ Source/Core/VideoCommon/ConstantManager.h     |   8 +-
+ Source/Core/VideoCommon/MaterialMaps.cpp      |  84 ++++++++++--
+ Source/Core/VideoCommon/MaterialMaps.h        |  26 +++-
+ Source/Core/VideoCommon/PixelShaderGen.cpp    |   2 +-
+ .../Core/VideoCommon/PixelShaderManager.cpp   |  16 ++-
+ Source/Core/VideoCommon/PixelShaderManager.h  |   4 +-
+ Source/Core/VideoCommon/SceneEffects.cpp      | 126 +++++++++++++++---
+ Source/Core/VideoCommon/SceneEffects.h        |  13 +-
+ Source/Core/VideoCommon/ShaderGenCommon.cpp   |   2 +-
+ Source/Core/VideoCommon/TextureCacheBase.cpp  |  27 ++--
+ Source/Core/VideoCommon/TextureCacheBase.h    |   7 +-
+ Source/Core/VideoCommon/VideoConfig.cpp       |  10 +-
+ Source/Core/VideoCommon/VideoConfig.h         |  16 ++-
+ 20 files changed, 371 insertions(+), 99 deletions(-)
+
+diff --git a/Source/Core/Core/Config/GraphicsSettings.cpp b/Source/Core/Core/Config/GraphicsSettings.cpp
+index fc5b4d4694..98916f0f97 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.cpp
++++ b/Source/Core/Core/Config/GraphicsSettings.cpp
+@@ -73,11 +73,23 @@ const Info<bool> GFX_HIRES_MATERIAL_MAPS_FLIP_Y{{System::GFX, "Settings", "Hires
+                                                 false};
+ const Info<int> GFX_HIRES_MATERIAL_MAPS_SPECULAR{
+     {System::GFX, "Settings", "HiresMaterialMapsSpecular"}, 100};
++const Info<bool> GFX_SURFACE_SHINE{{System::GFX, "Enhancements", "SurfaceShine"}, false};
++const Info<int> GFX_SURFACE_SHINE_STRENGTH{{System::GFX, "Enhancements", "SurfaceShineStrength"},
++                                           100};
++const Info<bool> GFX_SCENE_VIBRANCE{{System::GFX, "Enhancements", "SceneVibrance"}, false};
++const Info<int> GFX_SCENE_VIBRANCE_STRENGTH{{System::GFX, "Enhancements", "SceneVibranceStrength"},
++                                            100};
++const Info<bool> GFX_SCENE_VIGNETTE{{System::GFX, "Enhancements", "SceneVignette"}, false};
++const Info<int> GFX_SCENE_VIGNETTE_STRENGTH{{System::GFX, "Enhancements", "SceneVignetteStrength"},
++                                            100};
++const Info<bool> GFX_SCENE_SUN_RAYS{{System::GFX, "Enhancements", "SceneSunRays"}, false};
++const Info<int> GFX_SCENE_SUN_RAYS_STRENGTH{{System::GFX, "Enhancements", "SceneSunRaysStrength"},
++                                            100};
+ const Info<bool> GFX_SCENE_OCCLUSION{{System::GFX, "Enhancements", "SceneOcclusion"}, false};
+ const Info<int> GFX_SCENE_OCCLUSION_STRENGTH{
+     {System::GFX, "Enhancements", "SceneOcclusionStrength"}, 100};
+ const Info<bool> GFX_SCENE_BLOOM{{System::GFX, "Enhancements", "SceneBloom"}, false};
+-const Info<int> GFX_SCENE_BLOOM_STRENGTH{{System::GFX, "Enhancements", "SceneBloomStrength"}, 25};
++const Info<int> GFX_SCENE_BLOOM_STRENGTH{{System::GFX, "Enhancements", "SceneBloomStrength"}, 100};
+ const Info<bool> GFX_SCENE_TONE_MAPPING{{System::GFX, "Enhancements", "SceneToneMapping"}, false};
+ const Info<int> GFX_SCENE_TONE_MAPPING_STRENGTH{
+     {System::GFX, "Enhancements", "SceneToneMappingStrength"}, 50};
+diff --git a/Source/Core/Core/Config/GraphicsSettings.h b/Source/Core/Core/Config/GraphicsSettings.h
+index 4adc58cbe4..fc8a849fdb 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.h
++++ b/Source/Core/Core/Config/GraphicsSettings.h
+@@ -71,6 +71,14 @@ extern const Info<bool> GFX_CACHE_HIRES_TEXTURES;
+ extern const Info<bool> GFX_HIRES_MATERIAL_MAPS;
+ extern const Info<bool> GFX_HIRES_MATERIAL_MAPS_FLIP_Y;
+ extern const Info<int> GFX_HIRES_MATERIAL_MAPS_SPECULAR;
++extern const Info<bool> GFX_SURFACE_SHINE;
++extern const Info<int> GFX_SURFACE_SHINE_STRENGTH;
++extern const Info<bool> GFX_SCENE_VIBRANCE;
++extern const Info<int> GFX_SCENE_VIBRANCE_STRENGTH;
++extern const Info<bool> GFX_SCENE_VIGNETTE;
++extern const Info<int> GFX_SCENE_VIGNETTE_STRENGTH;
++extern const Info<bool> GFX_SCENE_SUN_RAYS;
++extern const Info<int> GFX_SCENE_SUN_RAYS_STRENGTH;
+ extern const Info<bool> GFX_SCENE_OCCLUSION;
+ extern const Info<int> GFX_SCENE_OCCLUSION_STRENGTH;
+ extern const Info<bool> GFX_SCENE_BLOOM;
+diff --git a/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp b/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp
+index b41b267243..c5bfb2f7f9 100644
+--- a/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp
++++ b/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp
+@@ -297,11 +297,31 @@ QGroupBox* EnhancementsWidget::CreateSceneEffectsBox()
+                 "medium impact on performance.<br><br><dolphin_emphasis>If unsure, leave this "
+                 "unchecked.</dolphin_emphasis>"),
+              Config::GFX_SCENE_OCCLUSION, Config::GFX_SCENE_OCCLUSION_STRENGTH, 200);
++  add_effect(tr("Surface Shine"),
++             tr("Adds highlights and bright edges to everything that the game lights. Textures "
++                "with material maps get the most out of it.<br><br>Needs specialized shaders. Not "
++                "available with stereoscopic 3D.<br><br><dolphin_emphasis>If unsure, leave this "
++                "unchecked.</dolphin_emphasis>"),
++             Config::GFX_SURFACE_SHINE, Config::GFX_SURFACE_SHINE_STRENGTH, 200);
+   add_effect(tr("Bloom"),
+              tr("Makes bright parts of the scene glow.<br><br>Many games already have their own "
+                 "bloom, which this is added to.<br><br><dolphin_emphasis>If unsure, leave this "
+                 "unchecked.</dolphin_emphasis>"),
+              Config::GFX_SCENE_BLOOM, Config::GFX_SCENE_BLOOM_STRENGTH, 200);
++  add_effect(
++      tr("Sun Rays"),
++      tr("Spreads light from very bright parts of the sky across the "
++         "screen.<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>"),
++      Config::GFX_SCENE_SUN_RAYS, Config::GFX_SCENE_SUN_RAYS_STRENGTH, 200);
++  add_effect(
++      tr("Vibrance"),
++      tr("Makes dull colors more vivid, and leaves strong ones alone.<br><br><dolphin_emphasis>If "
++         "unsure, leave this unchecked.</dolphin_emphasis>"),
++      Config::GFX_SCENE_VIBRANCE, Config::GFX_SCENE_VIBRANCE_STRENGTH, 400);
++  add_effect(tr("Vignette"),
++             tr("Slightly darkens the corners of the screen.<br><br><dolphin_emphasis>If unsure, "
++                "leave this unchecked.</dolphin_emphasis>"),
++             Config::GFX_SCENE_VIGNETTE, Config::GFX_SCENE_VIGNETTE_STRENGTH, 200);
+   add_effect(tr("Tone Mapping"),
+              tr("Adds some contrast and evens out the colors, like film does.<br><br>"
+                 "<dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>"),
+diff --git a/Source/Core/VideoCommon/Assets/CustomTextureData.h b/Source/Core/VideoCommon/Assets/CustomTextureData.h
+index d2908126e5..f6e338af08 100644
+--- a/Source/Core/VideoCommon/Assets/CustomTextureData.h
++++ b/Source/Core/VideoCommon/Assets/CustomTextureData.h
+@@ -30,9 +30,16 @@ public:
+   };
+   std::vector<ArraySlice> m_slices;
+ 
+-  // Index of the slice holding each companion map of a game texture, 0 if there is none.
+-  u32 m_material_slice = 0;
+-  u32 m_emissive_slice = 0;
++  // Companion map of a game texture. Its slice has as many levels as the texture itself, but only
++  // those from first_level to last_level contain data.
++  struct CompanionMap
++  {
++    u32 slice = 0;  // 0 if there is none
++    u32 first_level = 0;
++    u32 last_level = 0;
++  };
++  CompanionMap m_material_map;
++  CompanionMap m_emissive_map;
+ };
+ 
+ bool LoadDDSTexture(CustomTextureData* texture, const std::string& filename);
+diff --git a/Source/Core/VideoCommon/Assets/DirectFilesystemAssetLibrary.cpp b/Source/Core/VideoCommon/Assets/DirectFilesystemAssetLibrary.cpp
+index ade9587307..4fdba3ac21 100644
+--- a/Source/Core/VideoCommon/Assets/DirectFilesystemAssetLibrary.cpp
++++ b/Source/Core/VideoCommon/Assets/DirectFilesystemAssetLibrary.cpp
+@@ -340,9 +340,9 @@ CustomAssetLibrary::LoadInfo DirectFilesystemAssetLibrary::LoadTexture(const Ass
+     return {};
+ 
+   if (const auto it = asset_map.find("material"); it != asset_map.end())
+-    data->m_material_slice = AppendCompanionMapFromFile(asset_id, it->second, data);
++    data->m_material_map = AppendCompanionMapFromFile(asset_id, it->second, data);
+   if (const auto it = asset_map.find("emissive"); it != asset_map.end())
+-    data->m_emissive_slice = AppendCompanionMapFromFile(asset_id, it->second, data);
++    data->m_emissive_map = AppendCompanionMapFromFile(asset_id, it->second, data);
+ 
+   return LoadInfo{GetAssetSize(*data)};
+ }
+diff --git a/Source/Core/VideoCommon/Assets/TextureAssetUtils.cpp b/Source/Core/VideoCommon/Assets/TextureAssetUtils.cpp
+index ac15f06b80..5074e567fc 100644
+--- a/Source/Core/VideoCommon/Assets/TextureAssetUtils.cpp
++++ b/Source/Core/VideoCommon/Assets/TextureAssetUtils.cpp
+@@ -128,37 +128,61 @@ bool LoadTextureDataFromFile(const CustomAssetLibrary::AssetID& asset_id,
+   return false;
+ }
+ 
+-u32 AppendCompanionMapFromFile(const CustomAssetLibrary::AssetID& asset_id,
+-                               const std::filesystem::path& map_path, CustomTextureData* data)
++CustomTextureData::CompanionMap
++AppendCompanionMapFromFile(const CustomAssetLibrary::AssetID& asset_id,
++                           const std::filesystem::path& map_path, CustomTextureData* data)
+ {
+   CustomTextureData map_data;
+   if (!LoadTextureDataFromFile(asset_id, map_path, AbstractTextureType::Texture_2D, &map_data) ||
+       map_data.m_slices.empty() || map_data.m_slices[0].m_levels.empty() ||
+       !PurgeInvalidMipsFromTextureData(asset_id, &map_data))
+   {
+-    return 0;
++    return {};
+   }
+ 
++  // Maps often have a lower resolution than their texture. All layers of a texture array have the
++  // same size, but a map with half the size fits exactly into the second level, and so on.
+   const auto& color_levels = data->m_slices[0].m_levels;
+   auto& map_levels = map_data.m_slices[0].m_levels;
+-  if (map_levels[0].width != color_levels[0].width ||
+-      map_levels[0].height != color_levels[0].height ||
+-      map_levels[0].format != color_levels[0].format || map_levels.size() < color_levels.size())
++  for (size_t map_level = 0; map_level < map_levels.size(); ++map_level)
+   {
+-    WARN_LOG_FMT(VIDEO,
+-                 "Ignoring map '{}': it is {}x{} with format {} and {} levels, but its texture is "
+-                 "{}x{} with format {} and {} levels.",
+-                 PathToString(map_path), map_levels[0].width, map_levels[0].height,
+-                 static_cast<int>(map_levels[0].format), map_levels.size(), color_levels[0].width,
+-                 color_levels[0].height, static_cast<int>(color_levels[0].format),
+-                 color_levels.size());
+-    return 0;
++    const auto& map = map_levels[map_level];
++    const auto match = std::ranges::find_if(color_levels, [&](const auto& color) {
++      return color.width == map.width && color.height == map.height && color.format == map.format;
++    });
++    if (match == color_levels.end())
++      continue;
++
++    const size_t first_level = match - color_levels.begin();
++    const size_t count = std::min(map_levels.size() - map_level, color_levels.size() - first_level);
++
++    CustomTextureData::ArraySlice slice;
++    slice.m_levels.resize(color_levels.size());
++    for (size_t i = 0; i < color_levels.size(); ++i)
++    {
++      if (i >= first_level && i < first_level + count)
++      {
++        slice.m_levels[i] = std::move(map_levels[map_level + i - first_level]);
++        continue;
++      }
++      slice.m_levels[i].format = color_levels[i].format;
++      slice.m_levels[i].width = color_levels[i].width;
++      slice.m_levels[i].height = color_levels[i].height;
++      slice.m_levels[i].row_length = color_levels[i].row_length;
++    }
++    data->m_slices.push_back(std::move(slice));
++    return {static_cast<u32>(data->m_slices.size() - 1), static_cast<u32>(first_level),
++            static_cast<u32>(first_level + count - 1)};
+   }
+-  while (map_levels.size() > color_levels.size())
+-    map_levels.pop_back();
+ 
+-  data->m_slices.push_back(std::move(map_data.m_slices[0]));
+-  return static_cast<u32>(data->m_slices.size() - 1);
++  WARN_LOG_FMT(VIDEO,
++               "Ignoring map '{}': it is {}x{} with format {} and {} levels, which doesn't match "
++               "any level of its texture, which is {}x{} with format {} and {} levels.",
++               PathToString(map_path), map_levels[0].width, map_levels[0].height,
++               static_cast<int>(map_levels[0].format), map_levels.size(), color_levels[0].width,
++               color_levels[0].height, static_cast<int>(color_levels[0].format),
++               color_levels.size());
++  return {};
+ }
+ 
+ bool ValidateTextureData(const CustomAssetLibrary::AssetID& asset_id, const CustomTextureData& data,
+@@ -173,7 +197,7 @@ bool ValidateTextureData(const CustomAssetLibrary::AssetID& asset_id, const Cust
+   }
+ 
+   const std::size_t expected_slices =
+-      1 + (data.m_material_slice != 0 ? 1 : 0) + (data.m_emissive_slice != 0 ? 1 : 0);
++      1 + (data.m_material_map.slice != 0 ? 1 : 0) + (data.m_emissive_map.slice != 0 ? 1 : 0);
+   if (data.m_slices.size() > expected_slices)
+   {
+     ERROR_LOG_FMT(
+diff --git a/Source/Core/VideoCommon/Assets/TextureAssetUtils.h b/Source/Core/VideoCommon/Assets/TextureAssetUtils.h
+index e7551bfcf5..4f75d2c069 100644
+--- a/Source/Core/VideoCommon/Assets/TextureAssetUtils.h
++++ b/Source/Core/VideoCommon/Assets/TextureAssetUtils.h
+@@ -16,10 +16,10 @@ bool LoadTextureDataFromFile(const CustomAssetLibrary::AssetID& asset_id,
+                              CustomTextureData* data);
+ 
+ // Loads a companion map (see MaterialMaps.h) and appends it as a new slice of 'data'. The map is
+-// skipped if it can't share a texture array with the first slice. Returns the index of the new
+-// slice, or 0 if there is none.
+-u32 AppendCompanionMapFromFile(const CustomAssetLibrary::AssetID& asset_id,
+-                               const std::filesystem::path& map_path, CustomTextureData* data);
++// ignored if none of its levels has the same size and format as a level of the texture.
++CustomTextureData::CompanionMap
++AppendCompanionMapFromFile(const CustomAssetLibrary::AssetID& asset_id,
++                           const std::filesystem::path& map_path, CustomTextureData* data);
+ 
+ bool ValidateTextureData(const CustomAssetLibrary::AssetID& asset_id, const CustomTextureData& data,
+                          u32 native_width, u32 native_height);
+diff --git a/Source/Core/VideoCommon/ConstantManager.h b/Source/Core/VideoCommon/ConstantManager.h
+index 5acb13fe5c..7a40798c0d 100644
+--- a/Source/Core/VideoCommon/ConstantManager.h
++++ b/Source/Core/VideoCommon/ConstantManager.h
+@@ -6,6 +6,7 @@
+ #include <array>
+ 
+ #include "Common/CommonTypes.h"
++#include "VideoCommon/MaterialMaps.h"
+ 
+ // all constant buffer attributes must be 16 bytes aligned, so this are the only allowed components:
+ using float4 = std::array<float, 4>;
+@@ -61,11 +62,12 @@ struct alignas(16) PixelShaderConstants
+   LogicOp logic_op_mode;
+   // For custom shaders...
+   u32 time_ms;
+-  // For material maps, 4 bits per texture map (see MaterialMaps.h)
+-  u32 material_layers;
+-  u32 emissive_layers;
++  // For material maps
++  MaterialMaps::Bindings material_maps;
++  MaterialMaps::Bindings emissive_maps;
+   float material_specular;
+   float material_y_sign;
++  float surface_shine;
+ };
+ 
+ struct alignas(16) VertexShaderConstants
+diff --git a/Source/Core/VideoCommon/MaterialMaps.cpp b/Source/Core/VideoCommon/MaterialMaps.cpp
+index 70375c51d5..539ae0e3b0 100644
+--- a/Source/Core/VideoCommon/MaterialMaps.cpp
++++ b/Source/Core/VideoCommon/MaterialMaps.cpp
+@@ -11,7 +11,9 @@
+ #include "Common/StringUtil.h"
+ #include "VideoCommon/BPMemory.h"
+ #include "VideoCommon/PixelShaderGen.h"
++#include "VideoCommon/RenderState.h"
+ #include "VideoCommon/ShaderGenCommon.h"
++#include "VideoCommon/VideoConfig.h"
+ #include "VideoCommon/XFMemory.h"
+ 
+ namespace MaterialMaps
+@@ -99,11 +101,16 @@ bool IsUsed(const ShaderHostConfig& host_config, const pixel_shader_uid_data& ui
+ 
+ void WriteUniforms(ShaderCode& out)
+ {
+-  // Layer that holds the map of each texture, 4 bits per texture, 0 if it has none
++  // These match MaterialMaps::Bindings
+   out.Write("\tuint  material_layers;\n"
++            "\tuint  material_first_levels;\n"
++            "\tuint  material_last_levels;\n"
+             "\tuint  emissive_layers;\n"
++            "\tuint  emissive_first_levels;\n"
++            "\tuint  emissive_last_levels;\n"
+             "\tfloat material_specular;\n"
+-            "\tfloat material_y_sign;\n");
++            "\tfloat material_y_sign;\n"
++            "\tfloat surface_shine;\n");
+ }
+ 
+ static void WriteHighlights(ShaderCode& out, const LightingUidData& lighting, u32 num_channels)
+@@ -206,6 +213,30 @@ float3 dolphin_material_highlight(Light light, uint attnfunc, float3 pos, float3
+             fmt::arg("spec", static_cast<u32>(AttenuationFunc::Spec)),
+             fmt::arg("spot", static_cast<u32>(AttenuationFunc::Spot)));
+ 
++  // Maps with a lower resolution than their texture only have the smaller levels
++  out.Write(R"(
++float4 dolphin_sample_map(sampler2DArray tex, float2 uv, uint layer, uint first_level,
++                          uint last_level, uint texmode0)
++{{
++  float3 coords = float3(uv, float(layer));
++  float2 size = float2(textureSize(tex, 0).xy);
++  float2 dx = dFdx(uv) * size;
++  float2 dy = dFdy(uv) * size;
++  float dx2 = max(dot(dx, dx), 1e-12);
++  float dy2 = max(dot(dy, dy), 1e-12);
++  // In between the blurry result of using the longer axis and the noisy one of the shorter axis
++  float lod = max(0.25 * log2(dx2 * dy2), 0.5 * log2(max(dx2, dy2)) - 2.0);
++  lod = clamp(lod, float(first_level), float(last_level));
++)");
++  if (g_backend_info.bSupportsLodBiasInSampler)
++  {
++    // The bias also gets added to explicit levels, where it could lead to a missing one
++    out.Write("  lod -= float({}) / 256.0;\n",
++              BitfieldExtract<&SamplerState::TM0::lod_bias>("texmode0"));
++  }
++  out.Write("  return textureLod(tex, coords, lod);\n"
++            "}}\n\n");
++
+   WriteHighlights(out, uid_data.lighting, uid_data.numColorChans);
+ 
+   out.Write("DolphinMaterial dolphin_sample_material(float3 normal, float3 pos");
+@@ -230,7 +261,10 @@ float3 dolphin_material_highlight(Light light, uint attnfunc, float3 pos, float3
+ 		            float2({texdims}[{coord}].zw) / float2({texdims}[{map}].xy);
+ 		if (material_layer != 0u)
+ 		{{
+-			float4 map = texture(samp[{map}], float3(uv, float(material_layer)));
++			float4 map = dolphin_sample_map(samp[{map}], uv, material_layer,
++			                                (material_first_levels >> {shift}u) & 15u,
++			                                (material_last_levels >> {shift}u) & 15u,
++			                                samp_texmode0({map}));
+ 			float2 xy = map.ag * (255.0 / 127.0) - (128.0 / 127.0);
+ 			xy.y *= material_y_sign;
+ 			float z = sqrt(max(1.0 - dot(xy, xy), 0.01));
+@@ -239,7 +273,10 @@ float3 dolphin_material_highlight(Light light, uint attnfunc, float3 pos, float3
+ 			material.count += 1.0;
+ 		}}
+ 		if (emissive_layer != 0u)
+-			material.emissive += texture(samp[{map}], float3(uv, float(emissive_layer))).rgb;
++			material.emissive += dolphin_sample_map(samp[{map}], uv, emissive_layer,
++			                                        (emissive_first_levels >> {shift}u) & 15u,
++			                                        (emissive_last_levels >> {shift}u) & 15u,
++			                                        samp_texmode0({map})).rgb;
+ 	}}
+ )",
+               fmt::arg("shift", texmap * 4), fmt::arg("coord", texcoord), fmt::arg("map", texmap),
+@@ -264,23 +301,44 @@ void WriteSampling(ShaderCode& out)
+             "\t\tfrag_input.normal = normalize(frag_input.normal + material.gradient);\n");
+ }
+ 
+-void WriteShading(ShaderCode& out)
++void WriteShading(ShaderCode& out, const pixel_shader_uid_data& uid_data)
+ {
+-  // Surfaces are more reflective at grazing angles
++  // Surfaces that the game doesn't light, such as 2D elements, don't get any shine
++  bool is_lit = false;
++  for (u32 channel = 0; channel < uid_data.numColorChans; ++channel)
++  {
++    is_lit |= (uid_data.lighting.enablelighting & (1 << channel)) != 0 &&
++              static_cast<DiffuseFunc>((uid_data.lighting.diffusefunc >> (2 * channel)) & 0x3) !=
++                  DiffuseFunc::None;
++  }
++
++  // Based on Ishiiruka's forced Phong shading, with the settings of the texture packs made for it.
++  // Surfaces are more reflective at grazing angles.
+   out.Write(R"(
+-	if ((material_layers | emissive_layers) != 0u)
++	if ((material_layers | emissive_layers) != 0u || ({is_lit} && surface_shine > 0.0))
+ 	{{
+ 		float3 material_light = material.emissive * 255.0;
+-		if (material.count > 0.0 && dot(frag_input.normal, frag_input.normal) > 0.5)
++		bool has_material = material.count > 0.0;
++		bool has_shine = {is_lit} && surface_shine > 0.0;
++		if ((has_material || has_shine) && dot(frag_input.normal, frag_input.normal) > 0.5)
+ 		{{
+ 			float3 view = normalize(-frag_input.position);
+-			float rim = pow(1.0 - clamp(dot(view, frag_input.normal), 0.0, 1.0), 1.627);
+-			float strength = lerp(material.polish, sqrt(material.polish), rim) * material_specular;
+-			material_light += strength * dolphin_material_highlights(
+-				frag_input.position, frag_input.normal, view, material.polish);
++			float3 surface = float3(prev.rgb & 255);
++			// Without a material map, bright surfaces are assumed to be more polished than dark ones
++			float polish = has_material ? material.polish :
++			                              dot(surface, float3(0.2126, 0.7152, 0.0722)) * (0.14 / 255.0);
++			float rim = pow(1.0 - clamp(dot(view, frag_input.normal), 0.0, 1.0), 2.576);
++			float strength = lerp(polish, sqrt(polish), rim);
++			float amount = has_material ? material_specular : surface_shine;
++			material_light += strength * amount * dolphin_material_highlights(
++				frag_input.position, frag_input.normal, view, has_material ? polish : 0.3);
++			if (has_shine)
++				material_light += clamp(surface * 2.0 + 15.0, 127.0, 255.0) *
++				                  (rim * strength * 0.5 * surface_shine);
+ 		}}
+ 		prev.rgb = min((prev.rgb & 255) + iround(material_light), int3(255, 255, 255));
+ 	}}
+-)");
++)",
++            fmt::arg("is_lit", is_lit ? "true" : "false"));
+ }
+ }  // namespace MaterialMaps
+diff --git a/Source/Core/VideoCommon/MaterialMaps.h b/Source/Core/VideoCommon/MaterialMaps.h
+index 9c855ffdf4..d8de4b2d26 100644
+--- a/Source/Core/VideoCommon/MaterialMaps.h
++++ b/Source/Core/VideoCommon/MaterialMaps.h
+@@ -3,11 +3,14 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <map>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+ 
++#include "Common/CommonTypes.h"
++#include "VideoCommon/Assets/CustomTextureData.h"
+ #include "VideoCommon/Assets/Types.h"
+ 
+ class ShaderCode;
+@@ -16,8 +19,9 @@ struct pixel_shader_uid_data;
+ 
+ // Support for the material maps used by texture packs made for Ishiiruka-Dolphin.
+ //
+-// A custom texture "<name>.<ext>" can have companion maps with the same size, format and number of
+-// levels, which are uploaded as extra layers of its texture array:
++// A custom texture "<name>.<ext>" can have companion maps with the same format, which are uploaded
++// as extra layers of its texture array. Their size has to be that of the texture or of one of its
++// levels, for example half or a quarter of it:
+ //
+ // "<name>.mat.<ext>" (or "<name>.nrm.<ext>", used by older packs) is the material map:
+ //    Red: how polished the surface is, 0 is matte and 255 is mirror-like
+@@ -26,6 +30,22 @@ struct pixel_shader_uid_data;
+ // "<name>.lum.<ext>" is the emissive map, a color that is added on top of the lit surface.
+ namespace MaterialMaps
+ {
++// Where the maps of all bound textures are, with 4 bits per texture. Part of the uniform buffer.
++struct Bindings
++{
++  u32 layers = 0;  // 0 if the texture has no map
++  u32 first_levels = 0;
++  u32 last_levels = 0;
++
++  void Set(u32 texmap, const VideoCommon::CustomTextureData::CompanionMap& map)
++  {
++    layers |= map.slice << (texmap * 4);
++    first_levels |= std::min(map.first_level, 15u) << (texmap * 4);
++    last_levels |= std::min(map.last_level, 15u) << (texmap * 4);
++  }
++  bool operator==(const Bindings&) const = default;
++};
++
+ // Base name of a texture to the maps found for it, in the form expected by the asset library.
+ using CompanionFiles = std::map<std::string, VideoCommon::Assets::AssetMap, std::less<>>;
+ 
+@@ -44,5 +64,5 @@ void WriteFunctions(ShaderCode& out, const pixel_shader_uid_data& uid_data);
+ // Replaces the normal of frag_input. Goes before the lighting calculations.
+ void WriteSampling(ShaderCode& out);
+ // Adds highlights and emissive color to prev. Goes after the last TEV stage.
+-void WriteShading(ShaderCode& out);
++void WriteShading(ShaderCode& out, const pixel_shader_uid_data& uid_data);
+ }  // namespace MaterialMaps
+diff --git a/Source/Core/VideoCommon/PixelShaderGen.cpp b/Source/Core/VideoCommon/PixelShaderGen.cpp
+index f1520d2f19..6fdad7fb77 100644
+--- a/Source/Core/VideoCommon/PixelShaderGen.cpp
++++ b/Source/Core/VideoCommon/PixelShaderGen.cpp
+@@ -2043,7 +2043,7 @@ void WriteFragmentBody(APIType api_type, const ShaderHostConfig& host_config,
+   }
+ 
+   if (use_material_maps)
+-    MaterialMaps::WriteShading(out);
++    MaterialMaps::WriteShading(out, *uid_data);
+ 
+   out.Write("\tfrag_output.last_texture = rawtextemp;\n");
+   out.Write("\tfrag_output.main = prev;\n");
+diff --git a/Source/Core/VideoCommon/PixelShaderManager.cpp b/Source/Core/VideoCommon/PixelShaderManager.cpp
+index e58eed6c5e..6910ab91d1 100644
+--- a/Source/Core/VideoCommon/PixelShaderManager.cpp
++++ b/Source/Core/VideoCommon/PixelShaderManager.cpp
+@@ -275,21 +275,25 @@ void PixelShaderManager::SetTexDims(int texmapid, u32 width, u32 height)
+   constants.texdims[texmapid][1] = height;
+ }
+ 
+-void PixelShaderManager::SetMaterialMaps(u32 material_layers, u32 emissive_layers)
++void PixelShaderManager::SetMaterialMaps(const MaterialMaps::Bindings& material_maps,
++                                         const MaterialMaps::Bindings& emissive_maps)
+ {
+   const float specular = g_ActiveConfig.iHiresMaterialMapsSpecular / 100.0f;
+   const float y_sign = g_ActiveConfig.bHiresMaterialMapsFlipY ? -1.0f : 1.0f;
+-  if (constants.material_layers == material_layers &&
+-      constants.emissive_layers == emissive_layers && constants.material_specular == specular &&
+-      constants.material_y_sign == y_sign)
++  const float shine =
++      g_ActiveConfig.UseSurfaceShine() ? g_ActiveConfig.iSurfaceShineStrength / 100.0f : 0.0f;
++  if (constants.material_maps == material_maps && constants.emissive_maps == emissive_maps &&
++      constants.material_specular == specular && constants.material_y_sign == y_sign &&
++      constants.surface_shine == shine)
+   {
+     return;
+   }
+ 
+-  constants.material_layers = material_layers;
+-  constants.emissive_layers = emissive_layers;
++  constants.material_maps = material_maps;
++  constants.emissive_maps = emissive_maps;
+   constants.material_specular = specular;
+   constants.material_y_sign = y_sign;
++  constants.surface_shine = shine;
+   dirty = true;
+ }
+ 
+diff --git a/Source/Core/VideoCommon/PixelShaderManager.h b/Source/Core/VideoCommon/PixelShaderManager.h
+index e953125f84..633b167835 100644
+--- a/Source/Core/VideoCommon/PixelShaderManager.h
++++ b/Source/Core/VideoCommon/PixelShaderManager.h
+@@ -7,6 +7,7 @@
+ 
+ #include "Common/CommonTypes.h"
+ #include "VideoCommon/ConstantManager.h"
++#include "VideoCommon/MaterialMaps.h"
+ 
+ class PointerWrap;
+ 
+@@ -33,7 +34,8 @@ public:
+   void SetDestAlphaChanged();
+   void SetTexDims(int texmapid, u32 width, u32 height);
+   void SetSamplerState(int texmapid, u32 tm0, u32 tm1);
+-  void SetMaterialMaps(u32 material_layers, u32 emissive_layers);
++  void SetMaterialMaps(const MaterialMaps::Bindings& material_maps,
++                       const MaterialMaps::Bindings& emissive_maps);
+   void SetZTextureBias();
+   void SetViewportChanged();
+   void SetEfbScaleChanged(float scalex, float scaley);
+diff --git a/Source/Core/VideoCommon/SceneEffects.cpp b/Source/Core/VideoCommon/SceneEffects.cpp
+index a48e23003b..4d69960eb1 100644
+--- a/Source/Core/VideoCommon/SceneEffects.cpp
++++ b/Source/Core/VideoCommon/SceneEffects.cpp
+@@ -36,6 +36,7 @@ UBO_BINDING(std140, 1) uniform PSBlock
+   float4 u_region;
+   float4 u_bounds;
+   float4 u_params;
++  float4 u_more_params;
+   float4 u_target;
+ };
+ 
+@@ -76,7 +77,7 @@ constexpr std::string_view s_occlusion_shader = R"(
+ void main()
+ {
+   float2 uv = GetCoords();
+-  ocol0 = float4(1.0, 1.0, 1.0, 1.0);
++  ocol0 = float4(0.0, 0.0, 0.0, 1.0);
+ 
+   // Nothing was drawn here, or it's part of a sky that is drawn at the far plane
+   float raw_depth = GetRawDepth(uv);
+@@ -96,6 +97,7 @@ void main()
+   float noise = float((pixel.x * 5 + pixel.y * 11 + (pixel.x ^ pixel.y) * 2) & 15) / 16.0;
+ 
+   const int PAIRS = 10;
++  float3 light = float3(0.0, 0.0, 0.0);
+   float sum = 0.0;
+   float total = 0.0001;
+   for (int i = 0; i < PAIRS; i++)
+@@ -117,9 +119,12 @@ void main()
+     occlusion *= clamp(1.5 - 1.5 * height / radius, 0.0, 1.0);
+     float weight = 1.0 - 0.5 * from_center;
+     sum += occlusion * weight;
++    // What blocks the light also reflects some of its own color
++    float2 blocker = inverse_a > inverse_b ? uv_a : uv_b;
++    light += texture(samp1, float3(blocker, 0.0)).rgb * occlusion * weight;
+     total += weight;
+   }
+-  ocol0 = float4(1.0 - clamp(sum / total * 0.9, 0.0, 1.0), 0.0, 0.0, 1.0);
++  ocol0 = clamp(float4(light, total - sum * 0.9) / total, 0.0, 1.0);
+ }
+ )";
+ 
+@@ -128,7 +133,7 @@ void main()
+ {
+   float2 uv = GetCoords();
+   float center = GetDistance(GetRawDepth(uv));
+-  float sum = 0.0;
++  float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+   float total = 0.0;
+   for (int y = 0; y < 4; y++)
+   {
+@@ -138,15 +143,16 @@ void main()
+       // Don't blur across the edges of objects
+       float difference = abs(GetDistance(GetRawDepth(coords)) / center - 1.0);
+       float weight = max(1.0 - difference * 25.0, 0.0001);
+-      sum += texture(samp1, float3(coords, 0.0)).r * weight;
++      sum += texture(samp1, float3(coords, 0.0)) * weight;
+       total += weight;
+     }
+   }
+-  float result = sum / total;
+-  ocol0 = float4(result, result, result, 1.0);
++  ocol0 = sum / total;
+ }
+ )";
+ 
++// There is no threshold: the power makes everything but bright colors too dark to notice, without a
++// visible border around the parts that glow.
+ constexpr std::string_view s_bright_shader = R"(
+ void main()
+ {
+@@ -158,8 +164,7 @@ void main()
+     {
+       float2 coords = uv + (float2(float(x), float(y)) - 1.5) * 0.25 * u_target.xy;
+       float3 color = texture(samp0, float3(ClampCoords(coords), 0.0)).rgb;
+-      float brightness = dot(color, float3(0.299, 0.587, 0.114));
+-      sum += color * smoothstep(0.6, 1.0, brightness);
++      sum += pow(clamp(color, 0.0, 1.0), float3(4.9, 4.9, 4.9));
+     }
+   }
+   ocol0 = float4(sum / 16.0, 1.0);
+@@ -183,6 +188,31 @@ void main()
+ }
+ )";
+ 
++// Light that comes from bright parts of the sky and gets spread away from the center of the screen
++constexpr std::string_view s_sun_rays_shader = R"(
++void main()
++{
++  const int STEPS = 64;
++  float2 uv = GetCoords();
++  float2 to_center = (u_region.xy + u_region.zw * 0.5 - uv) * (0.6 / float(STEPS));
++  float3 sum = float3(0.0, 0.0, 0.0);
++  float decay = 1.0;
++  for (int i = 0; i < STEPS; i++)
++  {
++    uv += to_center;
++    // Only where nothing was drawn to the depth buffer
++    if (GetRawDepth(uv) > 0.9999)
++    {
++      float3 color = texture(samp1, float3(ClampCoords(uv), 0.0)).rgb;
++      float brightness = dot(color, float3(0.333, 0.333, 0.333));
++      sum += color * smoothstep(0.93, 1.0, brightness) * decay;
++    }
++    decay *= 0.97;
++  }
++  ocol0 = float4(sum * float3(1.0, 0.95, 0.85) * (0.75 / float(STEPS)), 1.0);
++}
++)";
++
+ constexpr std::string_view s_composite_shader = R"(
+ // Slightly darkens what is below the middle and brightens what is above, without clipping either end
+ float AddContrast(float x)
+@@ -200,22 +230,47 @@ void main()
+ 
+   if (u_params.x > 0.0)
+   {
+-    float occlusion = 1.0 - texture(samp1, float3(ClampCoords(uv), 0.0)).r;
++    float4 light = texture(samp1, float3(ClampCoords(uv), 0.0));
++    float occlusion = 1.0 - light.a;
+     // Light sources and other bright surfaces don't get darker
+     float brightness = dot(color, float3(0.299, 0.587, 0.114));
+     occlusion *= 1.0 - 0.7 * brightness * brightness;
+-    color *= clamp(1.0 - occlusion * u_params.x, 0.0, 1.0);
++    color *= clamp(1.0 - occlusion * u_params.x, 0.0, 1.0) * (1.0 + light.rgb * u_params.x);
+   }
+ 
+   if (u_params.z > 0.0)
+   {
+-    float3 glow = texture(samp2, float3(ClampCoords(uv), 0.0)).rgb * 0.5 +
++    // Like the eyes getting used to it, scenes that are bright everywhere glow less
++    float3 average = float3(0.0, 0.0, 0.0);
++    for (int i = 0; i < 9; i++)
++    {
++      float2 position = float2(float(i % 3), float(i / 3)) * 0.3 + 0.2;
++      average += texture(samp3, float3(lerp(u_bounds.xy, u_bounds.zw, position), 0.0)).rgb / 9.0;
++    }
++    float brightness = dot(average, float3(0.299, 0.587, 0.114));
++
++    float3 glow = texture(samp2, float3(ClampCoords(uv), 0.0)).rgb +
+                   texture(samp3, float3(ClampCoords(uv), 0.0)).rgb;
+-    glow *= u_params.z * 0.5;
++    glow *= u_params.z * 0.08 * (1.0 - clamp(2.0 * brightness * brightness, 0.0, 1.0));
+     // Never gets brighter than white
+     color = 1.0 - (1.0 - color) * (1.0 - clamp(glow, 0.0, 1.0));
+   }
+ 
++  if (u_more_params.z > 0.0)
++  {
++    float3 rays = texture(samp4, float3(ClampCoords(uv), 0.0)).rgb * u_more_params.z;
++    color = 1.0 - (1.0 - color) * (1.0 - clamp(rays, 0.0, 1.0));
++  }
++
++  if (u_more_params.x > 0.0)
++  {
++    // Dull colors change more than those that are already strong
++    float brightness = sqrt(dot(color * color, float3(0.299, 0.587, 0.114)));
++    float saturation = max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b));
++    float3 amount = float3(0.117, 0.117, 0.073) * u_more_params.x * (1.0 - saturation);
++    color = clamp(lerp(float3(brightness, brightness, brightness), color, 1.0 + amount), 0.0, 1.0);
++  }
++
+   if (u_params.w > 0.0)
+   {
+     // Changing the brightness instead of each channel keeps the hue
+@@ -236,6 +291,13 @@ void main()
+     color = lerp(color, clamp(mapped, 0.0, 1.0), u_params.w);
+   }
+ 
++  if (u_more_params.y > 0.0)
++  {
++    float2 position = ((uv - u_region.xy) / u_region.zw - 0.5) * float2(1.66, 1.39);
++    float darkness = pow(dot(position, position), 3.5) * 0.1 * u_more_params.y;
++    color *= clamp(1.0 - darkness, 0.0, 1.0);
++  }
++
+   ocol0 = float4(color, 1.0);
+ }
+ )";
+@@ -339,6 +401,7 @@ void SceneEffects::ReleaseResources()
+   m_occlusion = {};
+   m_occlusion_blurred = {};
+   m_bloom = {};
++  m_sun_rays = {};
+ }
+ 
+ bool SceneEffects::CreateResources()
+@@ -367,7 +430,9 @@ bool SceneEffects::CreateResources()
+          CreateTarget(&m_bloom[0][0], EFB_WIDTH / 2, EFB_HEIGHT / 2, "Bloom texture 0") &&
+          CreateTarget(&m_bloom[0][1], EFB_WIDTH / 2, EFB_HEIGHT / 2, "Bloom blur texture 0") &&
+          CreateTarget(&m_bloom[1][0], EFB_WIDTH / 8, EFB_HEIGHT / 8, "Bloom texture 1") &&
+-         CreateTarget(&m_bloom[1][1], EFB_WIDTH / 8, EFB_HEIGHT / 8, "Bloom blur texture 1");
++         CreateTarget(&m_bloom[1][1], EFB_WIDTH / 8, EFB_HEIGHT / 8, "Bloom blur texture 1") &&
++         CreateTarget(&m_sun_rays[0], EFB_WIDTH / 2, EFB_HEIGHT / 2, "Sun rays texture") &&
++         CreateTarget(&m_sun_rays[1], EFB_WIDTH / 2, EFB_HEIGHT / 2, "Sun rays blur texture");
+ }
+ 
+ bool SceneEffects::CompilePipelines()
+@@ -395,11 +460,12 @@ bool SceneEffects::CompilePipelines()
+     const char* name;
+   };
+   static constexpr std::array<PassInfo, NUM_PASSES> passes{{
+-      {s_occlusion_shader, 1, true, "Occlusion pixel shader"},
++      {s_occlusion_shader, 2, true, "Occlusion pixel shader"},
+       {s_occlusion_blur_shader, 2, true, "Occlusion blur pixel shader"},
+       {s_bright_shader, 1, false, "Bloom bright pixel shader"},
+       {s_blur_shader, 1, false, "Bloom blur pixel shader"},
+-      {s_composite_shader, 4, false, "Scene effects composite pixel shader"},
++      {s_sun_rays_shader, 2, true, "Sun rays pixel shader"},
++      {s_composite_shader, 5, false, "Scene effects composite pixel shader"},
+   }};
+ 
+   for (u32 i = 0; i < NUM_PASSES; ++i)
+@@ -473,6 +539,7 @@ void SceneEffects::Apply()
+ 
+   const bool use_occlusion = g_ActiveConfig.bSceneOcclusion;
+   const bool use_bloom = g_ActiveConfig.bSceneBloom;
++  const bool use_sun_rays = g_ActiveConfig.bSceneSunRays;
+ 
+   AbstractFramebuffer* const efb = g_framebuffer_manager->GetEFBFramebuffer();
+   const float efb_width = static_cast<float>(efb->GetWidth());
+@@ -501,9 +568,15 @@ void SceneEffects::Apply()
+       use_bloom ? g_ActiveConfig.iSceneBloomStrength / 100.0f : 0.0f,
+       g_ActiveConfig.bSceneToneMapping ? g_ActiveConfig.iSceneToneMappingStrength / 100.0f : 0.0f};
+ 
++  m_uniforms.more_params = {
++      g_ActiveConfig.bSceneVibrance ? g_ActiveConfig.iSceneVibranceStrength / 100.0f : 0.0f,
++      g_ActiveConfig.bSceneVignette ? g_ActiveConfig.iSceneVignetteStrength / 100.0f : 0.0f,
++      use_sun_rays ? g_ActiveConfig.iSceneSunRaysStrength / 100.0f : 0.0f, 0.0f};
++
+   AbstractTexture* const color = g_framebuffer_manager->ResolveEFBColorTexture(visible);
+-  AbstractTexture* const depth =
+-      use_occlusion ? g_framebuffer_manager->ResolveEFBDepthTexture(visible) : nullptr;
++  AbstractTexture* const depth = use_occlusion || use_sun_rays ?
++                                     g_framebuffer_manager->ResolveEFBDepthTexture(visible) :
++                                     nullptr;
+ 
+   g_gfx->BeginUtilityDrawing();
+ 
+@@ -513,10 +586,11 @@ void SceneEffects::Apply()
+ 
+   const SamplerState point = RenderState::GetPointSamplerState();
+   const SamplerState linear = RenderState::GetLinearSamplerState();
++  if (depth)
++    depth->FinishedRendering();
+   if (use_occlusion)
+   {
+-    depth->FinishedRendering();
+-    DrawPass(PASS_OCCLUSION, m_occlusion, depth, point);
++    DrawPass(PASS_OCCLUSION, m_occlusion, depth, point, m_scene_texture.get());
+     DrawPass(PASS_OCCLUSION_BLUR, m_occlusion_blurred, depth, point, m_occlusion.texture.get());
+   }
+ 
+@@ -538,6 +612,17 @@ void SceneEffects::Apply()
+     }
+   }
+ 
++  if (use_sun_rays)
++  {
++    DrawPass(PASS_SUN_RAYS, m_sun_rays[0], depth, point, m_scene_texture.get());
++    const float pixel_width = 1.0f / m_sun_rays[0].texture->GetWidth();
++    const float pixel_height = 1.0f / m_sun_rays[0].texture->GetHeight();
++    DrawPass(PASS_BLUR, m_sun_rays[1], m_sun_rays[0].texture.get(), linear, nullptr, pixel_width,
++             0.0f);
++    DrawPass(PASS_BLUR, m_sun_rays[0], m_sun_rays[1].texture.get(), linear, nullptr, 0.0f,
++             pixel_height);
++  }
++
+   m_uniforms.target = {1.0f / efb_width, 1.0f / efb_height, 0.0f, 0.0f};
+   g_vertex_manager->UploadUtilityUniforms(&m_uniforms, sizeof(m_uniforms));
+   g_gfx->SetFramebuffer(efb);
+@@ -550,7 +635,8 @@ void SceneEffects::Apply()
+   g_gfx->SetTexture(1, use_occlusion ? m_occlusion_blurred.texture.get() : m_scene_texture.get());
+   g_gfx->SetTexture(2, use_bloom ? m_bloom[0][0].texture.get() : m_scene_texture.get());
+   g_gfx->SetTexture(3, use_bloom ? m_bloom[1][0].texture.get() : m_scene_texture.get());
+-  for (u32 i = 1; i < 4; ++i)
++  g_gfx->SetTexture(4, use_sun_rays ? m_sun_rays[0].texture.get() : m_scene_texture.get());
++  for (u32 i = 1; i < 5; ++i)
+     g_gfx->SetSamplerState(i, linear);
+   g_gfx->Draw(0, 3);
+ 
+diff --git a/Source/Core/VideoCommon/SceneEffects.h b/Source/Core/VideoCommon/SceneEffects.h
+index 26b8c35776..207ece2477 100644
+--- a/Source/Core/VideoCommon/SceneEffects.h
++++ b/Source/Core/VideoCommon/SceneEffects.h
+@@ -19,9 +19,9 @@ struct VideoConfig;
+ 
+ namespace VideoCommon
+ {
+-// Ambient occlusion, bloom and tone mapping. Unlike post-processing shaders, which get the finished
+-// picture, these are applied to the EFB once per frame, between the 3D scene and the 2D elements
+-// that games draw on top of it. They can also use the depth buffer.
++// Ambient occlusion, bloom, sun rays and color adjustments. Unlike post-processing shaders, which
++// get the finished picture, these are applied to the EFB once per frame, between the 3D scene and
++// the 2D elements that games draw on top of it. They can also use the depth buffer.
+ class SceneEffects
+ {
+ public:
+@@ -48,6 +48,7 @@ private:
+     PASS_OCCLUSION_BLUR,
+     PASS_BRIGHT,
+     PASS_BLUR,
++    PASS_SUN_RAYS,
+     PASS_COMPOSITE,
+     NUM_PASSES
+   };
+@@ -66,9 +67,10 @@ private:
+     std::array<float, 4> region;  // offset and size of the viewport in the EFB
+     std::array<float, 4> bounds;  // area that is valid to sample
+     std::array<float, 4> params;  // strength of occlusion, its radius, bloom and tone mapping
+-    std::array<float, 4> target;  // size of a pixel in the output, blur direction
++    std::array<float, 4> more_params;  // strength of vibrance, vignette and sun rays
++    std::array<float, 4> target;       // size of a pixel in the output, blur direction
+   };
+-  static_assert(sizeof(Uniforms) == 96);
++  static_assert(sizeof(Uniforms) == 112);
+ 
+   void Apply();
+   bool CreateResources();
+@@ -88,6 +90,7 @@ private:
+   Target m_occlusion_blurred;
+   // Small and wide glow, each with a second target to blur them
+   std::array<std::array<Target, 2>, 2> m_bloom;
++  std::array<Target, 2> m_sun_rays;
+   bool m_failed = false;
+ 
+   // State of the 3D scene in the current frame
+diff --git a/Source/Core/VideoCommon/ShaderGenCommon.cpp b/Source/Core/VideoCommon/ShaderGenCommon.cpp
+index f162ef5337..7f984d0ce0 100644
+--- a/Source/Core/VideoCommon/ShaderGenCommon.cpp
++++ b/Source/Core/VideoCommon/ShaderGenCommon.cpp
+@@ -45,7 +45,7 @@ ShaderHostConfig ShaderHostConfig::GetCurrent()
+   bits.backend_dynamic_vertex_loader = g_backend_info.bSupportsDynamicVertexLoader;
+   bits.backend_vs_point_line_expand = g_ActiveConfig.UseVSForLinePointExpand();
+   bits.backend_gl_layer_in_fs = g_backend_info.bSupportsGLLayerInFS;
+-  bits.material_maps = g_ActiveConfig.UseMaterialMaps();
++  bits.material_maps = g_ActiveConfig.UseMaterialMaps() || g_ActiveConfig.UseSurfaceShine();
+   return bits;
+ }
+ 
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.cpp b/Source/Core/VideoCommon/TextureCacheBase.cpp
+index 70f24a3417..69eca55343 100644
+--- a/Source/Core/VideoCommon/TextureCacheBase.cpp
++++ b/Source/Core/VideoCommon/TextureCacheBase.cpp
+@@ -42,6 +42,7 @@
+ #include "VideoCommon/GraphicsModSystem/Runtime/FBInfo.h"
+ #include "VideoCommon/GraphicsModSystem/Runtime/GraphicsModActionData.h"
+ #include "VideoCommon/GraphicsModSystem/Runtime/GraphicsModManager.h"
++#include "VideoCommon/MaterialMaps.h"
+ #include "VideoCommon/OpcodeDecoding.h"
+ #include "VideoCommon/PixelShaderManager.h"
+ #include "VideoCommon/Present.h"
+@@ -420,8 +421,8 @@ void TextureCacheBase::ScaleTextureCacheEntryTo(RcTcacheEntry& entry, u32 new_wi
+                       entry->texture.get(), entry->texture->GetConfig().GetRect());
+   entry->texture.swap(new_texture->texture);
+   entry->framebuffer.swap(new_texture->framebuffer);
+-  entry->material_layer = 0;
+-  entry->emissive_layer = 0;
++  entry->material_map = {};
++  entry->emissive_map = {};
+ 
+   // At this point new_texture has the old texture in it,
+   // we can potentially reuse this, so let's move it back to the pool
+@@ -1196,8 +1197,8 @@ void TextureCacheBase::BindTextures(BitSet32 used_textures,
+ {
+   auto& system = Core::System::GetInstance();
+   auto& pixel_shader_manager = system.GetPixelShaderManager();
+-  u32 material_layers = 0;
+-  u32 emissive_layers = 0;
++  MaterialMaps::Bindings material_maps;
++  MaterialMaps::Bindings emissive_maps;
+   for (u32 i = 0; i < m_bound_textures.size(); i++)
+   {
+     const RcTcacheEntry& tentry = m_bound_textures[i];
+@@ -1205,8 +1206,8 @@ void TextureCacheBase::BindTextures(BitSet32 used_textures,
+     {
+       g_gfx->SetTexture(i, tentry->texture.get());
+       pixel_shader_manager.SetTexDims(i, tentry->native_width, tentry->native_height);
+-      material_layers |= tentry->material_layer << (i * 4);
+-      emissive_layers |= tentry->emissive_layer << (i * 4);
++      material_maps.Set(i, tentry->material_map);
++      emissive_maps.Set(i, tentry->emissive_map);
+ 
+       auto& state = samplers[i];
+       g_gfx->SetSamplerState(i, state);
+@@ -1214,7 +1215,7 @@ void TextureCacheBase::BindTextures(BitSet32 used_textures,
+     }
+   }
+ 
+-  pixel_shader_manager.SetMaterialMaps(material_layers, emissive_layers);
++  pixel_shader_manager.SetMaterialMaps(material_maps, emissive_maps);
+ 
+   TMEM::FinalizeBinds(used_textures);
+ }
+@@ -1753,8 +1754,8 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
+ }
+ 
+ // Note: the following function assumes that the first slice of CustomTextureData is the texture,
+-// and that any other slice is a companion map with the same size, format and number of levels. This
+-// is verified when the data is loaded.
++// and that any other slice is a companion map with the same size, format and number of levels, some
++// of which can be empty. This is verified when the data is loaded.
+ RcTcacheEntry TextureCacheBase::CreateTextureEntry(
+     const TextureCreationInfo& creation_info, const TextureInfo& texture_info,
+     const int safety_color_sample_size, VideoCommon::CustomTextureData* custom_texture_data,
+@@ -1785,13 +1786,17 @@ RcTcacheEntry TextureCacheBase::CreateTextureEntry(
+            ++level_index)
+       {
+         const auto& level = slice.m_levels[level_index];
++        if (level.data.empty())
++          continue;
+         entry->texture->Load(level_index, level.width, level.height, level.row_length,
+                              level.data.data(), level.data.size(), layer);
+       }
+     }
+ 
+-    entry->material_layer = custom_texture_data->m_material_slice;
+-    entry->emissive_layer = custom_texture_data->m_emissive_slice;
++    if (custom_texture_data->m_material_map.first_level < texLevels)
++      entry->material_map = custom_texture_data->m_material_map;
++    if (custom_texture_data->m_emissive_map.first_level < texLevels)
++      entry->emissive_map = custom_texture_data->m_emissive_map;
+     entry->has_arbitrary_mips = custom_arbitrary_mipmaps;
+     entry->is_custom_tex = true;
+   }
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.h b/Source/Core/VideoCommon/TextureCacheBase.h
+index 7777fe610b..9d685a7b51 100644
+--- a/Source/Core/VideoCommon/TextureCacheBase.h
++++ b/Source/Core/VideoCommon/TextureCacheBase.h
+@@ -23,6 +23,7 @@
+ 
+ #include "VideoCommon/AbstractTexture.h"
+ #include "VideoCommon/Assets/CustomAsset.h"
++#include "VideoCommon/Assets/CustomTextureData.h"
+ #include "VideoCommon/BPMemory.h"
+ #include "VideoCommon/HiresTextures.h"
+ #include "VideoCommon/TextureConfig.h"
+@@ -175,9 +176,9 @@ struct TCacheEntry
+   u32 memory_stride = 0;
+   bool is_efb_copy = false;
+   bool is_custom_tex = false;
+-  // Layers of the texture that hold its companion maps, 0 if there is none (see MaterialMaps.h)
+-  u32 material_layer = 0;
+-  u32 emissive_layer = 0;
++  // Layers of the texture that hold its companion maps (see MaterialMaps.h)
++  VideoCommon::CustomTextureData::CompanionMap material_map;
++  VideoCommon::CustomTextureData::CompanionMap emissive_map;
+   bool may_have_overlapping_textures = true;
+   // indicates that the mips in this texture are arbitrary content, aren't just downscaled
+   bool has_arbitrary_mips = false;
+diff --git a/Source/Core/VideoCommon/VideoConfig.cpp b/Source/Core/VideoCommon/VideoConfig.cpp
+index ec6d0e4ace..8b0f10cbd4 100644
+--- a/Source/Core/VideoCommon/VideoConfig.cpp
++++ b/Source/Core/VideoCommon/VideoConfig.cpp
+@@ -127,6 +127,14 @@ void VideoConfig::Refresh()
+   bHiresMaterialMaps = Config::Get(Config::GFX_HIRES_MATERIAL_MAPS);
+   bHiresMaterialMapsFlipY = Config::Get(Config::GFX_HIRES_MATERIAL_MAPS_FLIP_Y);
+   iHiresMaterialMapsSpecular = Config::Get(Config::GFX_HIRES_MATERIAL_MAPS_SPECULAR);
++  bSurfaceShine = Config::Get(Config::GFX_SURFACE_SHINE);
++  iSurfaceShineStrength = Config::Get(Config::GFX_SURFACE_SHINE_STRENGTH);
++  bSceneVibrance = Config::Get(Config::GFX_SCENE_VIBRANCE);
++  iSceneVibranceStrength = Config::Get(Config::GFX_SCENE_VIBRANCE_STRENGTH);
++  bSceneVignette = Config::Get(Config::GFX_SCENE_VIGNETTE);
++  iSceneVignetteStrength = Config::Get(Config::GFX_SCENE_VIGNETTE_STRENGTH);
++  bSceneSunRays = Config::Get(Config::GFX_SCENE_SUN_RAYS);
++  iSceneSunRaysStrength = Config::Get(Config::GFX_SCENE_SUN_RAYS_STRENGTH);
+   bSceneOcclusion = Config::Get(Config::GFX_SCENE_OCCLUSION);
+   iSceneOcclusionStrength = Config::Get(Config::GFX_SCENE_OCCLUSION_STRENGTH);
+   bSceneBloom = Config::Get(Config::GFX_SCENE_BLOOM);
+@@ -186,7 +194,7 @@ void VideoConfig::Refresh()
+   bStereoSwapEyes = Config::Get(Config::GFX_STEREO_SWAP_EYES);
+ 
+   // Material maps are lit per pixel, so they imply per-pixel lighting.
+-  if (UseMaterialMaps())
++  if (UseMaterialMaps() || UseSurfaceShine())
+     bEnablePixelLighting = true;
+ 
+   bStereoEFBMonoDepth = Config::Get(Config::GFX_STEREO_EFB_MONO_DEPTH);
+diff --git a/Source/Core/VideoCommon/VideoConfig.h b/Source/Core/VideoCommon/VideoConfig.h
+index 203d19ad3b..630bd2c033 100644
+--- a/Source/Core/VideoCommon/VideoConfig.h
++++ b/Source/Core/VideoCommon/VideoConfig.h
+@@ -278,10 +278,18 @@ struct VideoConfig final
+   bool bHiresMaterialMaps = false;
+   bool bHiresMaterialMapsFlipY = false;
+   int iHiresMaterialMapsSpecular = 100;  // Percentage
++  bool bSurfaceShine = false;
++  int iSurfaceShineStrength = 100;  // Percentage
++  bool bSceneVibrance = false;
++  int iSceneVibranceStrength = 100;  // Percentage
++  bool bSceneVignette = false;
++  int iSceneVignetteStrength = 100;  // Percentage
++  bool bSceneSunRays = false;
++  int iSceneSunRaysStrength = 100;  // Percentage
+   bool bSceneOcclusion = false;
+   int iSceneOcclusionStrength = 100;  // Percentage
+   bool bSceneBloom = false;
+-  int iSceneBloomStrength = 25;  // Percentage
++  int iSceneBloomStrength = 100;  // Percentage
+   bool bSceneToneMapping = false;
+   int iSceneToneMappingStrength = 50;  // Percentage
+   int iSceneEffectsTrigger = 0;        // VideoCommon::SceneEffects::Trigger
+@@ -390,9 +398,13 @@ struct VideoConfig final
+   {
+     return bHiresTextures && bHiresMaterialMaps && stereo_mode == StereoMode::Off;
+   }
++  // Shares the shader code of the material maps
++  bool UseSurfaceShine() const { return bSurfaceShine && stereo_mode == StereoMode::Off; }
+   bool UseSceneEffects() const
+   {
+-    return (bSceneOcclusion || bSceneBloom || bSceneToneMapping) && stereo_mode == StereoMode::Off;
++    return (bSceneOcclusion || bSceneBloom || bSceneVibrance || bSceneVignette || bSceneSunRays ||
++            bSceneToneMapping) &&
++           stereo_mode == StereoMode::Off;
+   }
+   bool UseVertexRounding() const { return bVertexRounding && iEFBScale != 1; }
+   bool ManualTextureSamplingWithCustomTextureSizes() const
+-- 
+2.43.0
+
