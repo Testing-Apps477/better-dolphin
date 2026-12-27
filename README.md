@@ -18,6 +18,19 @@ In *Graphics > Advanced*, turn on **Load Custom Textures** and **Load Material M
 
 In *Graphics > Enhancements*, under **Scene Effects**, turn on the effects that you want. At 100 %, **Surface Shine**, **Bloom**, **Vibrance** and **Vignette** use the same numbers as the settings that HenrikoMagnifico's packs come with for Ishiiruka, and **Sun Rays** come close to them. Those settings leave **Tone Mapping** off. If parts of a game are missing the effects, set *Apply* to *At the End of the Frame*. All of this can also be set for one game in its *Properties*.
 
+**Hotkeys:** every controller has its own hotkeys, and they all work without switching. In *Options > Hotkey Settings*, select a controller under *Device* to see or change them, or use *Hotkeys for This Device* in the window of a controller. The hotkeys of a controller only work while you hold its **Hold to Enable** button, if one is set. The game ignores that controller in the meantime. *Default* gives a gamepad this layout, with Back (Select) as the button to hold:
+
+| Hold Back and press | |
+|---|---|
+| Start | Stop the game |
+| A (bottom button) | Pause |
+| X (left button) | Screenshot |
+| R trigger | Fast forward |
+| R / L shoulder button | Save / load the selected slot |
+| D-pad left / right | Select the previous / next slot |
+
+A Wii Remote uses − as the button to hold, then + to stop, A to pause, B to fast forward, 2 to save and 1 to load.
+
 Options in `GFX.ini`, section `[Settings]`:
 
 - `HiresMaterialMapsSpecular`: strength of the highlights in percent (100)
