@@ -1,4 +1,4 @@
-From 5014431391295126e95ffc736bb64dc67cb4b9d4 Mon Sep 17 00:00:00 2001
+From b211c9479a2512888422adfd39979c80e2280f05 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 26 Dec 2026 20:41:56 +0000
 Subject: [PATCH 2/2] VideoCommon: Add ambient occlusion, bloom and tone
@@ -16,22 +16,22 @@ Claude-Session: https://claude.ai/code/session_01ULKiPruPu2qHKVnQtM1Ku4
 ---
  Source/Core/Core/Config/GraphicsSettings.cpp  |  13 +-
  Source/Core/Core/Config/GraphicsSettings.h    |   7 +
- .../Config/Graphics/EnhancementsWidget.cpp    |  54 ++
+ .../Config/Graphics/EnhancementsWidget.cpp    |  63 ++
  .../Config/Graphics/EnhancementsWidget.h      |   2 +
  Source/Core/VideoCommon/BPStructs.cpp         |   3 +
  Source/Core/VideoCommon/CMakeLists.txt        |   2 +
- Source/Core/VideoCommon/SceneEffects.cpp      | 554 ++++++++++++++++++
+ Source/Core/VideoCommon/SceneEffects.cpp      | 560 ++++++++++++++++++
  Source/Core/VideoCommon/SceneEffects.h        | 103 ++++
  Source/Core/VideoCommon/VertexManagerBase.cpp |   4 +
  Source/Core/VideoCommon/VideoBackendBase.cpp  |   3 +
  Source/Core/VideoCommon/VideoConfig.cpp       |   7 +
  Source/Core/VideoCommon/VideoConfig.h         |  14 +-
- 12 files changed, 763 insertions(+), 3 deletions(-)
+ 12 files changed, 778 insertions(+), 3 deletions(-)
  create mode 100644 Source/Core/VideoCommon/SceneEffects.cpp
  create mode 100644 Source/Core/VideoCommon/SceneEffects.h
 
 diff --git a/Source/Core/Core/Config/GraphicsSettings.cpp b/Source/Core/Core/Config/GraphicsSettings.cpp
-index 792c6fc97c..ee1852fb29 100644
+index 792c6fc97c..fc5b4d4694 100644
 --- a/Source/Core/Core/Config/GraphicsSettings.cpp
 +++ b/Source/Core/Core/Config/GraphicsSettings.cpp
 @@ -69,10 +69,19 @@ const Info<int> GFX_TEXTURE_PNG_COMPRESSION_LEVEL{
@@ -48,10 +48,10 @@ index 792c6fc97c..ee1852fb29 100644
 +const Info<int> GFX_SCENE_OCCLUSION_STRENGTH{
 +    {System::GFX, "Enhancements", "SceneOcclusionStrength"}, 100};
 +const Info<bool> GFX_SCENE_BLOOM{{System::GFX, "Enhancements", "SceneBloom"}, false};
-+const Info<int> GFX_SCENE_BLOOM_STRENGTH{{System::GFX, "Enhancements", "SceneBloomStrength"}, 50};
++const Info<int> GFX_SCENE_BLOOM_STRENGTH{{System::GFX, "Enhancements", "SceneBloomStrength"}, 25};
 +const Info<bool> GFX_SCENE_TONE_MAPPING{{System::GFX, "Enhancements", "SceneToneMapping"}, false};
 +const Info<int> GFX_SCENE_TONE_MAPPING_STRENGTH{
-+    {System::GFX, "Enhancements", "SceneToneMappingStrength"}, 70};
++    {System::GFX, "Enhancements", "SceneToneMappingStrength"}, 50};
 +const Info<int> GFX_SCENE_EFFECTS_TRIGGER{{System::GFX, "Enhancements", "SceneEffectsTrigger"}, 0};
  const Info<bool> GFX_DUMP_EFB_TARGET{{System::GFX, "Settings", "DumpEFBTarget"}, false};
  const Info<bool> GFX_DUMP_XFB_TARGET{{System::GFX, "Settings", "DumpXFBTarget"}, false};
@@ -75,18 +75,19 @@ index 5e5502c446..4adc58cbe4 100644
  extern const Info<bool> GFX_DUMP_XFB_TARGET;
  extern const Info<bool> GFX_DUMP_FRAMES_AS_IMAGES;
 diff --git a/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp b/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp
-index 8d8eb3f54a..b0810cbfc4 100644
+index 8d8eb3f54a..b41b267243 100644
 --- a/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp
 +++ b/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp
-@@ -18,6 +18,7 @@
+@@ -18,6 +18,8 @@
  #include "DolphinQt/Config/ConfigControls/ConfigBool.h"
  #include "DolphinQt/Config/ConfigControls/ConfigChoice.h"
  #include "DolphinQt/Config/ConfigControls/ConfigFloatSlider.h"
++#include "DolphinQt/Config/ConfigControls/ConfigInteger.h"
 +#include "DolphinQt/Config/ConfigControls/ConfigSlider.h"
  #include "DolphinQt/Config/GameConfigWidget.h"
  #include "DolphinQt/Config/Graphics/ColorCorrectionConfigWindow.h"
  #include "DolphinQt/Config/Graphics/GraphicsPane.h"
-@@ -253,12 +254,65 @@ void EnhancementsWidget::CreateWidgets()
+@@ -253,12 +255,73 @@ void EnhancementsWidget::CreateWidgets()
    }
  
    main_layout->addWidget(enhancements_box);
@@ -113,10 +114,18 @@ index 8d8eb3f54a..b0810cbfc4 100644
 +    slider->SetDescription(tr("Strength of the effect."));
 +    slider->setEnabled(checkbox->isChecked());
 +    connect(checkbox, &ConfigBool::toggled, slider, &ConfigSlider::setEnabled);
++    // Shows the exact strength, and follows the slider because both use the same setting
++    auto* const number = new ConfigInteger(0, maximum, strength, m_game_layer, 5);
++    number->setSuffix(QStringLiteral(" %"));
++    number->SetTitle(name);
++    number->SetDescription(tr("Strength of the effect."));
++    number->setEnabled(checkbox->isChecked());
++    connect(checkbox, &ConfigBool::toggled, number, &ConfigInteger::setEnabled);
 +
 +    const int row = layout->rowCount();
 +    layout->addWidget(checkbox, row, 0);
 +    layout->addWidget(slider, row, 1);
++    layout->addWidget(number, row, 2);
 +  };
 +
 +  add_effect(tr("Ambient Occlusion"),
@@ -130,7 +139,7 @@ index 8d8eb3f54a..b0810cbfc4 100644
 +                "unchecked.</dolphin_emphasis>"),
 +             Config::GFX_SCENE_BLOOM, Config::GFX_SCENE_BLOOM_STRENGTH, 200);
 +  add_effect(tr("Tone Mapping"),
-+             tr("Gives the scene more contrast and richer colors, like film does.<br><br>"
++             tr("Adds some contrast and evens out the colors, like film does.<br><br>"
 +                "<dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>"),
 +             Config::GFX_SCENE_TONE_MAPPING, Config::GFX_SCENE_TONE_MAPPING_STRENGTH, 100);
 +
@@ -144,7 +153,7 @@ index 8d8eb3f54a..b0810cbfc4 100644
 +         "Before 2D Elements.</dolphin_emphasis>"));
 +  const int row = layout->rowCount();
 +  layout->addWidget(new QLabel(tr("Apply:")), row, 0);
-+  layout->addWidget(trigger, row, 1);
++  layout->addWidget(trigger, row, 1, 1, -1);
 +
 +  return box;
 +}
@@ -208,10 +217,10 @@ index 9cb4d8b02c..f4c5b2ec80 100644
    ShaderCompileUtils.cpp
 diff --git a/Source/Core/VideoCommon/SceneEffects.cpp b/Source/Core/VideoCommon/SceneEffects.cpp
 new file mode 100644
-index 0000000000..237a515a4a
+index 0000000000..a48e23003b
 --- /dev/null
 +++ b/Source/Core/VideoCommon/SceneEffects.cpp
-@@ -0,0 +1,554 @@
+@@ -0,0 +1,560 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -279,63 +288,61 @@ index 0000000000..237a515a4a
 +}
 +)";
 +
-+// Based on "Scalable Ambient Obscurance" by McGuire, Mara and Luebke.  The size of a unit is
-+// different in every game, so the radius is relative to the screen instead of the scene.
++// Compares each pixel with pairs of points on opposite sides of it.  The inverse of the distance
++// changes linearly across the screen on any flat surface, so the average of a pair is equal to the
++// center unless the surface is bent. This doesn't need the direction of the surface, which can't be
++// calculated reliably: games with a large view distance only have a few depth steps for a wall or a
++// floor, and getting the direction from those leads to stripes.
++//
++// The size of a unit is different in every game, so the radius is relative to the screen.
 +constexpr std::string_view s_occlusion_shader = R"(
-+float3 GetPosition(float2 uv)
-+{
-+  uv = ClampCoords(uv);
-+  float2 ndc = (uv - u_region.xy) / u_region.zw * 2.0 - 1.0;
-+  float dist = GetDistance(GetRawDepth(uv));
-+  return float3((ndc + u_view.zw) * u_view.xy, 1.0) * dist;
-+}
-+
 +void main()
 +{
 +  float2 uv = GetCoords();
 +  ocol0 = float4(1.0, 1.0, 1.0, 1.0);
 +
 +  // Nothing was drawn here, or it's part of a sky that is drawn at the far plane
-+  if (GetRawDepth(uv) >= 0.99999)
++  float raw_depth = GetRawDepth(uv);
++  if (raw_depth >= 0.99999)
 +    return;
 +
-+  float3 pos = GetPosition(uv);
-+  float3 left = pos - GetPosition(uv - float2(u_target.x, 0.0));
-+  float3 right = GetPosition(uv + float2(u_target.x, 0.0)) - pos;
-+  float3 up = pos - GetPosition(uv - float2(0.0, u_target.y));
-+  float3 down = GetPosition(uv + float2(0.0, u_target.y)) - pos;
-+  float3 dx = abs(left.z) < abs(right.z) ? left : right;
-+  float3 dy = abs(up.z) < abs(down.z) ? up : down;
-+  float3 normal = cross(dx, dy);
-+  if (!(dot(normal, normal) > 0.0))
-+    return;
-+  normal = normalize(normal);
-+  if (dot(normal, pos) > 0.0)
-+    normal = -normal;
-+
++  float center = GetDistance(raw_depth);
 +  float2 screen_radius = u_params.y * u_region.zw * float2(u_view.y / u_view.x, 1.0);
-+  float radius = u_params.y * 2.0 * u_view.y * pos.z;
-+  float radius2 = radius * radius;
++  float radius = u_params.y * 2.0 * u_view.y * center;
++
++  // How far apart two consecutive values of the depth buffer are
++  float depth_step = center * center / (16777216.0 * abs(u_depth.y * u_depth.w));
++  float bias = 2.0 * depth_step + 0.02 * radius;
 +
 +  // 4x4 pattern, which gets removed by a blur of the same size
 +  int2 pixel = int2(gl_FragCoord.xy) & 3;
 +  float noise = float((pixel.x * 5 + pixel.y * 11 + (pixel.x ^ pixel.y) * 2) & 15) / 16.0;
 +
-+  const int SAMPLES = 16;
++  const int PAIRS = 10;
 +  float sum = 0.0;
-+  for (int i = 0; i < SAMPLES; i++)
++  float total = 0.0001;
++  for (int i = 0; i < PAIRS; i++)
 +  {
-+    float distance_from_center = (float(i) + 0.5 + 0.5 * noise) / float(SAMPLES);
-+    float angle = float(i) * 2.39996323 + noise * 6.2831853;
-+    float2 offset = float2(cos(angle), sin(angle)) * distance_from_center;
-+    float3 to_sample = GetPosition(uv + offset * screen_radius) - pos;
-+    float len2 = dot(to_sample, to_sample);
-+    float falloff = max(1.0 - len2 / radius2, 0.0);
-+    float height = dot(to_sample, normal) - 0.002 * pos.z;
-+    sum += falloff * max(height, 0.0) / sqrt(len2 + 0.0001 * radius2);
++    float from_center = (float(i) + 0.25 + 0.75 * noise) / float(PAIRS);
++    float angle = float(i) * 2.39996323 + noise * 3.14159265;
++    float2 offset = float2(cos(angle), sin(angle)) * from_center * screen_radius;
++    float2 uv_a = uv + offset;
++    float2 uv_b = uv - offset;
++    if (any(notEqual(uv_a, ClampCoords(uv_a))) || any(notEqual(uv_b, ClampCoords(uv_b))))
++      continue;
++
++    float inverse_a = 1.0 / GetDistance(GetRawDepth(uv_a));
++    float inverse_b = 1.0 / GetDistance(GetRawDepth(uv_b));
++    // How much closer to the camera the surroundings are
++    float height = center - 2.0 / (inverse_a + inverse_b);
++    float occlusion = clamp((height - bias) / (from_center * radius + bias), 0.0, 1.0);
++    // Objects far in front of this pixel don't cast a shadow on it
++    occlusion *= clamp(1.5 - 1.5 * height / radius, 0.0, 1.0);
++    float weight = 1.0 - 0.5 * from_center;
++    sum += occlusion * weight;
++    total += weight;
 +  }
-+  float occlusion = clamp(sum * 3.5 / float(SAMPLES), 0.0, 1.0);
-+  ocol0 = float4(1.0 - occlusion, 0.0, 0.0, 1.0);
++  ocol0 = float4(1.0 - clamp(sum / total * 0.9, 0.0, 1.0), 0.0, 0.0, 1.0);
 +}
 +)";
 +
@@ -374,8 +381,8 @@ index 0000000000..237a515a4a
 +    {
 +      float2 coords = uv + (float2(float(x), float(y)) - 1.5) * 0.25 * u_target.xy;
 +      float3 color = texture(samp0, float3(ClampCoords(coords), 0.0)).rgb;
-+      float brightness = max(color.r, max(color.g, color.b));
-+      sum += color * smoothstep(0.55, 1.0, brightness);
++      float brightness = dot(color, float3(0.299, 0.587, 0.114));
++      sum += color * smoothstep(0.6, 1.0, brightness);
 +    }
 +  }
 +  ocol0 = float4(sum / 16.0, 1.0);
@@ -400,10 +407,13 @@ index 0000000000..237a515a4a
 +)";
 +
 +constexpr std::string_view s_composite_shader = R"(
-+// Fitted ACES curve by Krzysztof Narkowicz
-+float3 Filmic(float3 x)
++// Slightly darkens what is below the middle and brightens what is above, without clipping either end
++float AddContrast(float x)
 +{
-+  return (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
++  const float MIDDLE = 0.4;
++  const float POWER = 1.15;
++  return x < MIDDLE ? MIDDLE * pow(x / MIDDLE, POWER) :
++                      1.0 - (1.0 - MIDDLE) * pow((1.0 - x) / (1.0 - MIDDLE), POWER);
 +}
 +
 +void main()
@@ -431,16 +441,21 @@ index 0000000000..237a515a4a
 +
 +  if (u_params.w > 0.0)
 +  {
-+    const float EXPOSURE = 0.6;
-+    float3 linear_color = pow(color, float3(2.2, 2.2, 2.2));
-+    float3 mapped = Filmic(linear_color * EXPOSURE) /
-+                    Filmic(float3(EXPOSURE, EXPOSURE, EXPOSURE));
-+    mapped = pow(clamp(mapped, 0.0, 1.0), float3(0.45454545, 0.45454545, 0.45454545));
-+    // Colors that aren't already saturated get a bit more vivid
++    // Changing the brightness instead of each channel keeps the hue
++    float brightness = clamp(dot(color, float3(0.299, 0.587, 0.114)), 0.0, 1.0);
++    float3 mapped = color * (AddContrast(brightness) / max(brightness, 0.001));
++    // Bright colors turn into white gradually, like on film
 +    float highest = max(mapped.r, max(mapped.g, mapped.b));
++    float new_brightness = min(dot(mapped, float3(0.299, 0.587, 0.114)), 1.0);
++    if (highest > 1.0)
++      mapped = lerp(mapped, float3(new_brightness, new_brightness, new_brightness),
++                    (highest - 1.0) / max(highest - new_brightness, 0.001));
++    // Dull colors get a bit more vivid, but colors that are already strong get toned down
++    highest = max(mapped.r, max(mapped.g, mapped.b));
 +    float lowest = min(mapped.r, min(mapped.g, mapped.b));
-+    float gray = dot(mapped, float3(0.299, 0.587, 0.114));
-+    mapped = lerp(float3(gray, gray, gray), mapped, 1.0 + 0.1 * (1.0 - (highest - lowest)));
++    float saturation = (highest - lowest) / max(highest, 0.001);
++    mapped = lerp(float3(new_brightness, new_brightness, new_brightness), mapped,
++                  lerp(1.15, 0.85, saturation));
 +    color = lerp(color, clamp(mapped, 0.0, 1.0), u_params.w);
 +  }
 +
@@ -705,7 +720,7 @@ index 0000000000..237a515a4a
 +  m_uniforms.bounds = {(visible.left + 0.5f) / efb_width, (visible.top + 0.5f) / efb_height,
 +                       (visible.right - 0.5f) / efb_width, (visible.bottom - 0.5f) / efb_height};
 +  m_uniforms.params = {
-+      use_occlusion ? g_ActiveConfig.iSceneOcclusionStrength / 100.0f : 0.0f, 0.07f,
++      use_occlusion ? g_ActiveConfig.iSceneOcclusionStrength / 100.0f : 0.0f, 0.05f,
 +      use_bloom ? g_ActiveConfig.iSceneBloomStrength / 100.0f : 0.0f,
 +      g_ActiveConfig.bSceneToneMapping ? g_ActiveConfig.iSceneToneMappingStrength / 100.0f : 0.0f};
 +
@@ -944,7 +959,7 @@ index 0a24213208..ec6d0e4ace 100644
    bDumpXFBTarget = Config::Get(Config::GFX_DUMP_XFB_TARGET);
    bEnableGPUTextureDecoding = Config::Get(Config::GFX_ENABLE_GPU_TEXTURE_DECODING);
 diff --git a/Source/Core/VideoCommon/VideoConfig.h b/Source/Core/VideoCommon/VideoConfig.h
-index a4e974c2af..27e6aee66f 100644
+index a4e974c2af..203d19ad3b 100644
 --- a/Source/Core/VideoCommon/VideoConfig.h
 +++ b/Source/Core/VideoCommon/VideoConfig.h
 @@ -278,6 +278,13 @@ struct VideoConfig final
@@ -954,9 +969,9 @@ index a4e974c2af..27e6aee66f 100644
 +  bool bSceneOcclusion = false;
 +  int iSceneOcclusionStrength = 100;  // Percentage
 +  bool bSceneBloom = false;
-+  int iSceneBloomStrength = 50;  // Percentage
++  int iSceneBloomStrength = 25;  // Percentage
 +  bool bSceneToneMapping = false;
-+  int iSceneToneMappingStrength = 70;  // Percentage
++  int iSceneToneMappingStrength = 50;  // Percentage
 +  int iSceneEffectsTrigger = 0;        // VideoCommon::SceneEffects::Trigger
    bool bDumpEFBTarget = false;
    bool bDumpXFBTarget = false;
