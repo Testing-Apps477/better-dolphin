@@ -1,0 +1,630 @@
+From 1e2b0a41ba0aee97f2ca5c29ff63a4891715d191 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 23:59:25 +0000
+Subject: [PATCH] VideoCommon: Add cheats to the quick menu, and make it open
+ reliably
+
+Hotkeys that are a combination of buttons work without the button that
+enables the others. Hotkey files from before the quick menu get Ctrl+M
+once. Losing focus while the hotkey is held no longer closes the menu.
+
+The Cheats page turns Action Replay and Gecko codes on and off. Gecko
+codes with a hook keep running until the game is restarted, because the
+game would otherwise jump into a code that is no longer there.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPq53mFqkKrEJzKDShC
+---
+ Source/Core/Core/Config/UISettings.cpp    |   2 +
+ Source/Core/Core/Config/UISettings.h      |   1 +
+ Source/Core/Core/HotkeyManager.cpp        |  73 +++++++-
+ Source/Core/Core/HotkeyManager.h          |   3 +
+ Source/Core/DolphinQt/HotkeyScheduler.cpp |  23 ++-
+ Source/Core/VideoCommon/QuickMenu.cpp     | 213 +++++++++++++++++++++-
+ Source/Core/VideoCommon/QuickMenu.h       |   5 +-
+ 7 files changed, 305 insertions(+), 15 deletions(-)
+
+diff --git a/Source/Core/Core/Config/UISettings.cpp b/Source/Core/Core/Config/UISettings.cpp
+index c15b19a..39ff14d 100644
+--- a/Source/Core/Core/Config/UISettings.cpp
++++ b/Source/Core/Core/Config/UISettings.cpp
+@@ -14,6 +14,8 @@ const Info<bool> MAIN_USE_GAME_COVERS{{System::Main, "General", "UseGameCovers"}
+ const Info<bool> MAIN_USE_GAME_COVERS{{System::Main, "General", "UseGameCovers"}, false};
+ #endif
+ const Info<bool> MAIN_FOCUSED_HOTKEYS{{System::Main, "General", "HotkeysRequireFocus"}, true};
++const Info<bool> MAIN_QUICK_MENU_HOTKEY_ADDED{{System::Main, "General", "QuickMenuHotkeyAdded"},
++                                              false};
+ const Info<bool> MAIN_RECURSIVE_ISO_PATHS{{System::Main, "General", "RecursiveISOPaths"}, false};
+ const Info<std::string> MAIN_CURRENT_STATE_PATH{{System::Main, "General", "CurrentStatePath"}, ""};
+ 
+diff --git a/Source/Core/Core/Config/UISettings.h b/Source/Core/Core/Config/UISettings.h
+index 8629c07..f4c2b5c 100644
+--- a/Source/Core/Core/Config/UISettings.h
++++ b/Source/Core/Core/Config/UISettings.h
+@@ -18,6 +18,7 @@ namespace Config
+ extern const Info<bool> MAIN_USE_DISCORD_PRESENCE;
+ extern const Info<bool> MAIN_USE_GAME_COVERS;
+ extern const Info<bool> MAIN_FOCUSED_HOTKEYS;
++extern const Info<bool> MAIN_QUICK_MENU_HOTKEY_ADDED;
+ extern const Info<bool> MAIN_RECURSIVE_ISO_PATHS;
+ extern const Info<std::string> MAIN_CURRENT_STATE_PATH;
+ 
+diff --git a/Source/Core/Core/HotkeyManager.cpp b/Source/Core/Core/HotkeyManager.cpp
+index d5de480..226d503 100644
+--- a/Source/Core/Core/HotkeyManager.cpp
++++ b/Source/Core/Core/HotkeyManager.cpp
+@@ -17,6 +17,9 @@
+ #include "Common/Assert.h"
+ #include "Common/Common.h"
+ #include "Common/CommonTypes.h"
++#include "Common/Config/Config.h"
++
++#include "Core/Config/UISettings.h"
+ 
+ #include "InputCommon/ControllerEmu/ControlGroup/Buttons.h"
+ #include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
+@@ -304,8 +307,23 @@ void LoadConfig()
+   ClearSetDevices();
+ 
+   // Without a file, all sets are given the default device.
+-  if (!s_config.LoadConfig())
++  const bool has_file = s_config.LoadConfig();
++  if (!has_file)
+     ClearSetDevices();
++
++  // Files that were saved before the quick menu existed don't have its hotkey. This is only done
++  // once, so that the hotkey can be cleared.
++  if (Config::Get(Config::MAIN_QUICK_MENU_HOTKEY_ADDED))
++    return;
++
++  if (has_file)
++  {
++    // Without a keyboard, try again the next time.
++    if (!GetSet(0)->AddDefaultQuickMenuHotkey())
++      return;
++    s_config.SaveConfig();
++  }
++  Config::SetBase(Config::MAIN_QUICK_MENU_HOTKEY_ADDED, true);
+ }
+ 
+ ControllerEmu::ControlGroup* GetHotkeyGroup(HotkeyGroup group, int set)
+@@ -460,6 +478,20 @@ InputConfig* HotkeyManager::GetConfig() const
+   return HotkeyManagerEmu::GetConfig();
+ }
+ 
++// Of the pressed hotkeys, returns those that are a combination of buttons, such as "@(A+B)". They
++// can't be pressed by accident, so they also work without the button that enables the others.
++static u32 GetCombinations(const ControllerEmu::Buttons& group, u32 pressed)
++{
++  u32 combinations = 0;
++  for (size_t i = 0; i < group.controls.size(); ++i)
++  {
++    const u32 bit = 1u << i;
++    if ((pressed & bit) != 0 && group.controls[i]->control_ref->GetExpression().starts_with("@("))
++      combinations |= bit;
++  }
++  return combinations;
++}
++
+ void HotkeyManager::GetInput(HotkeyStatus* kb, bool ignore_focus)
+ {
+   std::array<u32, 32> bitmasks;
+@@ -484,6 +516,7 @@ void HotkeyManager::GetInput(HotkeyStatus* kb, bool ignore_focus)
+   m_was_held[ignore_focus] = is_held;
+ 
+   bool any_pressed = false;
++  bool any_combination_pressed = false;
+   for (std::size_t group = 0; group < s_groups_info.size(); group++)
+   {
+     if (s_groups_info[group].ignore_focus != ignore_focus)
+@@ -496,12 +529,15 @@ void HotkeyManager::GetInput(HotkeyStatus* kb, bool ignore_focus)
+ 
+     if (needs_hold)
+     {
++      const u32 combinations = GetCombinations(*m_keys[group], pressed);
++
+       // Buttons that are pressed for the game don't become hotkeys when the button is held later.
+-      m_ignored[group] = just_held ? pressed : (m_ignored[group] & pressed);
++      m_ignored[group] = (just_held ? pressed : (m_ignored[group] & pressed)) & ~combinations;
+       pressed &= ~m_ignored[group];
+       any_pressed |= pressed != 0;
++      any_combination_pressed |= combinations != 0;
+       if (!is_held)
+-        continue;
++        pressed = combinations;
+     }
+ 
+     kb->button[group] |= pressed;
+@@ -520,7 +556,7 @@ void HotkeyManager::GetInput(HotkeyStatus* kb, bool ignore_focus)
+     SetGameInputBlocked(any_pressed || (Clock::now() - m_hold_start_time) >= BLOCK_DELAY);
+   else
+     // If the hotkey button is released first, wait for the other one.
+-    SetGameInputBlocked(m_is_blocking && any_pressed);
++    SetGameInputBlocked(any_combination_pressed || (m_is_blocking && any_pressed));
+ }
+ 
+ void HotkeyManager::SetGameInputBlocked(bool blocked)
+@@ -613,6 +649,35 @@ void HotkeyManager::SetHotkeyExpression(int id, const std::string& expression)
+   m_keys[group]->SetControlExpression(GetIndexForGroup(group, id), expression);
+ }
+ 
++bool HotkeyManager::AddDefaultQuickMenuHotkey()
++{
++#ifdef ANDROID
++  return false;
++#else
++  const auto lock = GetStateLock();
++  const int group = FindGroupByID(HK_QUICK_MENU);
++  const auto& control = m_keys[group]->controls[GetIndexForGroup(group, HK_QUICK_MENU)];
++  if (!control->control_ref->GetExpression().empty())
++    return true;
++
++  const auto keyboard = g_controller_interface.GetDefaultDeviceString();
++  ciface::Core::DeviceQualifier qualifier;
++  qualifier.FromString(keyboard);
++  const auto device = g_controller_interface.FindDevice(qualifier);
++  // Only the keyboard and mouse have this priority.
++  if (!device ||
++      device->GetSortPriority() != ciface::Core::Device::DEFAULT_DEVICE_SORT_PRIORITY)
++  {
++    return false;
++  }
++
++  // This set may belong to a controller, so the keyboard has to be named.
++  SetHotkeyExpression(HK_QUICK_MENU, fmt::format("@(`{0}:Ctrl`+`{0}:M`)", keyboard));
++  UpdateReferences(g_controller_interface);
++  return true;
++#endif
++}
++
+ void HotkeyManager::LoadControllerDefaults(const ciface::Core::Device& device)
+ {
+   // Uses the first of the names that the device has. They depend on the input backend.
+diff --git a/Source/Core/Core/HotkeyManager.h b/Source/Core/Core/HotkeyManager.h
+index b9c27a8..278c836 100644
+--- a/Source/Core/Core/HotkeyManager.h
++++ b/Source/Core/Core/HotkeyManager.h
+@@ -254,6 +254,8 @@ public:
+   int FindGroupByID(int id) const;
+   int GetIndexForGroup(int group, int id) const;
+   void LoadDefaults(const ControllerInterface& ciface) override;
++  // Does nothing if the hotkey is already mapped. Returns false if there is no keyboard.
++  bool AddDefaultQuickMenuHotkey();
+ 
+ private:
+   void SetHotkeyExpression(int id, const std::string& expression);
+@@ -266,6 +268,7 @@ private:
+   std::array<ControllerEmu::ControlGroup*, NUM_HOTKEY_GROUPS> m_hotkey_groups{};
+ 
+   // The button that has to be held for the other hotkeys of this set to work, if it is mapped.
++  // Hotkeys that are a combination of buttons work without it.
+   ControllerEmu::Buttons* m_hold_group;
+ 
+   // The hotkeys that need focus and those that don't are read separately.
+diff --git a/Source/Core/DolphinQt/HotkeyScheduler.cpp b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+index b0df27b..6758d17 100644
+--- a/Source/Core/DolphinQt/HotkeyScheduler.cpp
++++ b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+@@ -197,11 +197,24 @@ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+   constexpr auto MAX_INPUT_BLOCK = std::chrono::milliseconds{500};
+   static Clock::time_point s_next_redraw;
+   static Clock::time_point s_unblock_time;
++  static Clock::time_point s_last_held;
++
++  // The window can lose focus for a moment while the hotkey is held, for example because the guide
++  // button also opens an overlay. That isn't a second press, which would close the menu again.
++  constexpr auto MIN_RELEASE_TIME = std::chrono::milliseconds{150};
++  const bool was_released = Clock::now() - s_last_held >= MIN_RELEASE_TIME;
++  const bool toggled = IsHotkey(HK_QUICK_MENU) && was_released;
++  if (!accept_input || IsHotkey(HK_QUICK_MENU, true))
++    s_last_held = Clock::now();
+ 
+-  const bool toggled = IsHotkey(HK_QUICK_MENU);
+-  const Core::State state = Core::GetState(system);
+   const u32 held = accept_input ? QuickMenu::GetHeldButtons(system) : 0;
+ 
++  // This has to be read before the state, because the host thread changes them the other way round.
++  const QuickMenuRequest request = s_quick_menu_request;
++  const Core::State state = Core::GetState(system);
++  if (state != Core::State::Running && state != Core::State::Paused)
++    QuickMenu::OnGameStopped();
++
+   // The game was resumed or stopped by something else.
+   if (QuickMenu::IsOpen() && state != Core::State::Paused)
+     QuickMenu::Close();
+@@ -222,14 +235,14 @@ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+       return false;
+     }
+ 
+-    if (s_quick_menu_request == QuickMenuRequest::None)
++    if (request == QuickMenuRequest::None)
+     {
+       if (toggled)
+         RequestQuickMenu();
+       return false;
+     }
+ 
+-    if (s_quick_menu_request != QuickMenuRequest::Paused)
++    if (request != QuickMenuRequest::Paused)
+       return false;
+ 
+     s_quick_menu_request = QuickMenuRequest::None;
+@@ -247,7 +260,7 @@ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+   s_unblock_time = now + MAX_INPUT_BLOCK;
+ 
+   const QuickMenu::Action action =
+-      toggled ? QuickMenu::Action::Resume : QuickMenu::Update(system, held);
++      toggled ? QuickMenu::Action::Resume : QuickMenu::Update(held, accept_input);
+   switch (action)
+   {
+   case QuickMenu::Action::None:
+diff --git a/Source/Core/VideoCommon/QuickMenu.cpp b/Source/Core/VideoCommon/QuickMenu.cpp
+index 944aa40..c0126ba 100644
+--- a/Source/Core/VideoCommon/QuickMenu.cpp
++++ b/Source/Core/VideoCommon/QuickMenu.cpp
+@@ -11,6 +11,7 @@
+ #include <functional>
+ #include <memory>
+ #include <mutex>
++#include <set>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -20,13 +21,20 @@
+ 
+ #include "AudioCommon/AudioCommon.h"
+ 
++#include "Common/CommonPaths.h"
+ #include "Common/Config/Config.h"
++#include "Common/FileUtil.h"
++#include "Common/IniFile.h"
+ 
++#include "Core/AchievementManager.h"
++#include "Core/ActionReplay.h"
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Config/WiimoteSettings.h"
+ #include "Core/ConfigManager.h"
+ #include "Core/Core.h"
++#include "Core/GeckoCode.h"
++#include "Core/GeckoCodeConfig.h"
+ #include "Core/HW/GCPad.h"
+ #include "Core/HW/GCPadEmu.h"
+ #include "Core/HW/SI/SI.h"
+@@ -68,8 +76,12 @@ enum class Page
+   Main,
+   Graphics,
+   Sound,
++  Cheats,
+ };
+ 
++// Longer pages scroll.
++constexpr size_t MAX_VISIBLE_ROWS = 12;
++
+ struct Row
+ {
+   std::string label;
+@@ -96,8 +108,12 @@ struct View
+ {
+   std::string title;
+   std::string hint;
++  // The ones that fit, starting with the row "first_row" of the page
+   std::vector<RowView> rows;
+   size_t selected = 0;
++  size_t first_row = 0;
++  size_t row_count = 0;
++  bool is_wide = false;
+   // The selected state slot, on the main page
+   bool has_slot = false;
+   std::string slot_title;
+@@ -116,6 +132,7 @@ View s_view;
+ Page s_page = Page::Main;
+ std::vector<Row> s_rows;
+ size_t s_selected = 0;
++size_t s_first_visible = 0;
+ size_t s_main_page_selected = 0;
+ bool s_asked = false;
+ // Held since before the menu was opened. They count once they have been released.
+@@ -125,6 +142,11 @@ Clock::time_point s_next_repeat;
+ u32 s_slot = 0;
+ State::SlotPreview s_slot_preview;
+ Clock::time_point s_next_slot_refresh;
++std::vector<ActionReplay::ARCode> s_ar_codes;
++std::vector<Gecko::GeckoCode> s_gecko_codes;
++bool s_cheats_changed = false;
++// The Gecko codes with a hook that the game has been running with. See HasHook.
++std::set<std::string> s_running_hooks;
+ 
+ // These are only used by the video thread.
+ std::shared_ptr<const State::Screenshot> s_picture;
+@@ -221,6 +243,7 @@ std::vector<Row> CreateMainPage()
+   rows.back().enabled = [] { return s_slot_preview.is_used; };
+   rows.push_back(ActionRow("Undo Load State", Action::UndoLoadState));
+   rows.back().enabled = [] { return State::CanUndoLoadState(); };
++  rows.push_back(PageRow("Cheats", Page::Cheats));
+   rows.push_back(PageRow("Graphics", Page::Graphics));
+   rows.push_back(PageRow("Sound and Speed", Page::Sound));
+   rows.push_back(ActionRow("Take Screenshot", Action::TakeScreenshot));
+@@ -347,6 +370,136 @@ std::vector<Row> CreateSoundPage()
+   return rows;
+ }
+ 
++// Codes of these types make the game jump into the list of codes. If one was taken out of the list
++// while the game is running, the game would still jump there and could crash.
++bool HasHook(const Gecko::GeckoCode& code)
++{
++  for (size_t i = 0; i < code.codes.size(); ++i)
++  {
++    const auto& [address, data, original_line] = code.codes[i];
++    // Without the bits for the base address and the highest bit of the address
++    switch ((address >> 24) & 0xee)
++    {
++    case 0xc2:
++    case 0xc4:
++      return true;
++    // These are followed by lines of data.
++    case 0xc0:
++      i += data;
++      break;
++    case 0x06:
++      i += (size_t{data} + 7) / 8;
++      break;
++    case 0x08:
++      ++i;
++      break;
++    default:
++      break;
++    }
++  }
++  return false;
++}
++
++std::string GetCheatsPath()
++{
++  return File::GetUserPath(D_GAMESETTINGS_IDX) + SConfig::GetInstance().GetGameID() + ".ini";
++}
++
++// Loads and saves the same way as the cheats manager, which reads the file again when the game is
++// resumed.
++void LoadCheats()
++{
++  Common::IniFile local_ini;
++  local_ini.Load(GetCheatsPath());
++  const Common::IniFile default_ini = SConfig::GetInstance().LoadDefaultGameIni();
++  s_ar_codes = ActionReplay::LoadCodes(default_ini, local_ini);
++  s_gecko_codes = Gecko::LoadCodes(default_ini, local_ini);
++
++  // The game doesn't run with these yet.
++  if (s_cheats_changed)
++    return;
++
++  for (const Gecko::GeckoCode& code : s_gecko_codes)
++  {
++    if (code.enabled && HasHook(code))
++      s_running_hooks.insert(code.name);
++  }
++}
++
++void SaveCheats()
++{
++  Common::IniFile local_ini;
++  local_ini.Load(GetCheatsPath());
++  ActionReplay::SaveCodes(&local_ini, s_ar_codes);
++  Gecko::SaveCodes(local_ini, s_gecko_codes);
++  local_ini.Save(GetCheatsPath());
++  s_cheats_changed = true;
++}
++
++// Done when the menu is closed, so that a code which is only turned on for a moment never runs.
++void ApplyCheats()
++{
++  if (!std::exchange(s_cheats_changed, false))
++    return;
++
++  const std::string game_id = SConfig::GetInstance().GetGameID();
++  const u16 revision = SConfig::GetInstance().GetRevision();
++  ActionReplay::ApplyCodes(s_ar_codes, game_id, revision);
++
++  std::vector<Gecko::GeckoCode> gecko_codes = s_gecko_codes;
++  for (Gecko::GeckoCode& code : gecko_codes)
++  {
++    if (code.enabled && HasHook(code))
++      s_running_hooks.insert(code.name);
++    else if (s_running_hooks.contains(code.name))
++      code.enabled = true;
++  }
++  Gecko::SetActiveCodes(gecko_codes, game_id, revision);
++}
++
++std::vector<Row> CreateCheatsPage()
++{
++  if (!Config::AreCheatsEnabled())
++    return {{.label = "Turned off in Config > General"}};
++  if (AchievementManager::GetInstance().IsHardcoreModeActive())
++    return {{.label = "Not available in hardcore mode"}};
++
++  LoadCheats();
++
++  std::vector<Row> rows;
++  for (size_t i = 0; i < s_ar_codes.size(); ++i)
++  {
++    rows.push_back({.label = s_ar_codes[i].name,
++                    .value = [i] { return OnOff(s_ar_codes[i].enabled); },
++                    .confirm =
++                        [i] {
++                          s_ar_codes[i].enabled = !s_ar_codes[i].enabled;
++                          SaveCheats();
++                          return Action::None;
++                        }});
++  }
++  for (size_t i = 0; i < s_gecko_codes.size(); ++i)
++  {
++    rows.push_back({.label = s_gecko_codes[i].name,
++                    .value =
++                        [i] {
++                          const Gecko::GeckoCode& code = s_gecko_codes[i];
++                          if (!code.enabled && s_running_hooks.contains(code.name))
++                            return std::string("Off after restart");
++                          return OnOff(code.enabled);
++                        },
++                    .confirm =
++                        [i] {
++                          s_gecko_codes[i].enabled = !s_gecko_codes[i].enabled;
++                          SaveCheats();
++                          return Action::None;
++                        }});
++  }
++  if (rows.empty())
++    rows.push_back({.label = "This game has no cheats yet"});
++  return rows;
++}
++
+ void ShowPage(Page page)
+ {
+   if (s_page == Page::Main)
+@@ -364,7 +517,11 @@ void ShowPage(Page page)
+   case Page::Sound:
+     s_rows = CreateSoundPage();
+     break;
++  case Page::Cheats:
++    s_rows = CreateCheatsPage();
++    break;
+   }
++  s_first_visible = 0;
+   s_selected = page == Page::Main ? s_main_page_selected : 0;
+ }
+ 
+@@ -402,9 +559,22 @@ void UpdateView()
+     view.title = "Sound and Speed";
+     view.hint = "Left and Right: Change    B: Back";
+     break;
++  case Page::Cheats:
++    view.title = "Cheats";
++    view.hint = "A: On or Off    B: Back    Some only change after restarting the game.";
++    view.is_wide = true;
++    break;
+   }
+ 
+-  for (size_t i = 0; i < s_rows.size(); ++i)
++  // Scroll no further than needed to show the selected row.
++  s_first_visible = std::min(s_first_visible, s_selected);
++  if (s_selected >= s_first_visible + MAX_VISIBLE_ROWS)
++    s_first_visible = s_selected - MAX_VISIBLE_ROWS + 1;
++  view.first_row = s_first_visible;
++  view.row_count = s_rows.size();
++
++  const size_t end = std::min(s_first_visible + MAX_VISIBLE_ROWS, s_rows.size());
++  for (size_t i = s_first_visible; i < end; ++i)
+   {
+     const Row& row = s_rows[i];
+     view.rows.push_back({.label = row.label,
+@@ -414,7 +584,7 @@ void UpdateView()
+     if (s_asked && i == s_selected)
+       view.rows.back().value = "Press again";
+   }
+-  view.selected = s_selected;
++  view.selected = s_selected - s_first_visible;
+ 
+   std::lock_guard lock(s_view_mutex);
+   s_view = std::move(view);
+@@ -445,6 +615,14 @@ Action Press(u32 button)
+     return Action::None;
+   case BUTTON_LEFT:
+   case BUTTON_RIGHT:
++    if (s_page == Page::Cheats)
++    {
++      // The list can be long.
++      s_selected = button == BUTTON_LEFT ?
++                       s_selected - std::min(s_selected, MAX_VISIBLE_ROWS) :
++                       std::min(s_selected + MAX_VISIBLE_ROWS, s_rows.size() - 1);
++      return Action::None;
++    }
+     return row.change ? row.change(button == BUTTON_LEFT ? -1 : 1) : Action::None;
+   case BUTTON_CONFIRM:
+     if (!row.confirm || !IsEnabled(row))
+@@ -587,6 +765,7 @@ void Open(u32 held_buttons)
+ {
+   s_page = Page::Main;
+   s_selected = 0;
++  s_first_visible = 0;
+   s_main_page_selected = 0;
+   s_asked = false;
+   s_ignored_buttons = held_buttons;
+@@ -601,6 +780,13 @@ void Open(u32 held_buttons)
+ void Close()
+ {
+   s_open = false;
++  ApplyCheats();
++}
++
++void OnGameStopped()
++{
++  s_running_hooks.clear();
++  s_cheats_changed = false;
+ }
+ 
+ bool IsOpen()
+@@ -608,9 +794,12 @@ bool IsOpen()
+   return s_open;
+ }
+ 
+-Action Update(Core::System& system, u32 held_buttons)
++Action Update(u32 held_buttons, bool has_input)
+ {
+-  s_ignored_buttons &= held_buttons;
++  if (has_input)
++    s_ignored_buttons &= held_buttons;
++  else
++    s_ignored_buttons = ~0u;
+   const u32 held = held_buttons & ~s_ignored_buttons;
+   const u32 pressed = held & ~s_previous_buttons;
+   const bool changed = held != std::exchange(s_previous_buttons, held);
+@@ -718,7 +907,7 @@ void Draw()
+ 
+   // Everything is relative to the text, which is made to fit the window.
+   // The main page leaves room for the state slot next to it.
+-  const float menu_columns = s_view.has_slot ? 20.0f : 24.0f;
++  const float menu_columns = s_view.has_slot ? 20.0f : s_view.is_wide ? 36.0f : 24.0f;
+   const float slot_columns = s_view.has_slot ? 17.0f : 0.0f;
+   const float line_count = static_cast<float>(s_view.rows.size()) * 1.5f + 7.0f;
+   const float text_size =
+@@ -775,6 +964,20 @@ void Draw()
+     y += row_height;
+   }
+ 
++  if (s_view.row_count > s_view.rows.size())
++  {
++    const float bar_right = top_left.x + width - std::floor(padding * 0.15f);
++    const float bar_left = bar_right - std::max(std::floor(padding * 0.15f), 2.0f);
++    const float bar_height = row_height * s_view.rows.size();
++    const float bar_top = y - bar_height;
++    const float row_part = bar_height / s_view.row_count;
++    const float thumb_top = bar_top + row_part * s_view.first_row;
++    draw_list->AddRectFilled(ImVec2(bar_left, bar_top), ImVec2(bar_right, y), LINE_COLOR);
++    draw_list->AddRectFilled(ImVec2(bar_left, thumb_top),
++                             ImVec2(bar_right, thumb_top + row_part * s_view.rows.size()),
++                             HINT_COLOR);
++  }
++
+   y = std::floor(y + text_size * 0.4f);
+   draw_list->AddLine(ImVec2(left, y), ImVec2(right, y), LINE_COLOR);
+   y += text_size * 0.5f;
+diff --git a/Source/Core/VideoCommon/QuickMenu.h b/Source/Core/VideoCommon/QuickMenu.h
+index 3a01a4b..31940e3 100644
+--- a/Source/Core/VideoCommon/QuickMenu.h
++++ b/Source/Core/VideoCommon/QuickMenu.h
+@@ -50,7 +50,10 @@ u32 GetHeldButtons(Core::System& system);
+ void Open(u32 held_buttons);
+ void Close();
+ bool IsOpen();
+-Action Update(Core::System& system, u32 held_buttons);
++// Without input, buttons that are held once it returns have to be released first.
++Action Update(u32 held_buttons, bool has_input);
++// Forgets what is only valid for one session of a game.
++void OnGameStopped();
+ 
+ // Draws the paused game again, with the menu if it is open.
+ void Redraw();
+-- 
+2.43.0
+

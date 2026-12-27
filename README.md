@@ -20,7 +20,7 @@ In *Graphics > Enhancements*, under **Scene Effects**, turn on the effects that 
 
 ### Hotkeys
 
-**Hotkeys:** every controller has its own hotkeys, and they all work without switching. In *Options > Hotkey Settings*, select a controller under *Device* to see or change them, or use *Hotkeys for This Device* in the window of a controller. The hotkeys of a controller only work while you hold its **Hold to Enable** button, if one is set. The game ignores that controller in the meantime. *Default* gives a gamepad this layout, with Back (Select) as the button to hold:
+**Hotkeys:** every controller has its own hotkeys, and they all work without switching. In *Options > Hotkey Settings*, select a controller under *Device* to see or change them, or use *Hotkeys for This Device* in the window of a controller. The hotkeys of a controller only work while you hold its **Hold to Enable** button, if one is set. A hotkey that is itself a combination, such as L3 + R3, works without it. The game ignores that controller in the meantime. *Default* gives a gamepad this layout, with Back (Select) as the button to hold:
 
 | Hold Back and press | |
 |---|---|
@@ -35,7 +35,9 @@ In *Graphics > Enhancements*, under **Scene Effects**, turn on the effects that 
 A Wii Remote uses − as the button to hold, then + to stop, HOME for the quick menu, A to pause, B to fast forward, 2 to save and 1 to load.
 ### Quick menu
 
-*Open Quick Menu* in the hotkeys pauses the game and shows a menu over it: hold Back and press Y (the top button) on a gamepad, − and HOME on a Wii Remote, or press Ctrl+M on a keyboard. Hotkeys that were set up before this was added need it to be set once, or use *Default*. Move with the D-pad or stick, A selects and B goes back. The arrow keys, Enter and Escape work too. It uses the buttons that are set for the game's emulated controllers, so it can't be used with a Wii Remote that is set to *Real Wii Remote*.
+*Open Quick Menu* in the hotkeys pauses the game and shows a menu over it: hold Back and press Y (the top button) on a gamepad, − and HOME on a Wii Remote, or press Ctrl+M on a keyboard. Move with the D-pad or stick, A selects and B goes back. The arrow keys, Enter and Escape work too. It uses the buttons that are set for the game's emulated controllers, so it can't be used with a Wii Remote that is set to *Real Wii Remote*.
+
+*Cheats* turns the game's cheats on and off while you play. Add them first in *Properties* of the game, and turn on *Enable Cheats* in *Config > General*. Changes start when you resume. A cheat that shows *Off after restart* keeps running until you close the game, because stopping it earlier could crash the game. Other cheats may also need a restart to show a change, which can't be detected.
 
 It saves and loads states, shows the screenshot of the selected slot, and changes graphics, sound and speed. Changes to graphics show when the game continues. It isn't available during NetPlay.
 
