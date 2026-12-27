@@ -1,0 +1,1333 @@
+From a896641159ac16412e89fd32c42701e5b5071abb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 20:53:59 +0000
+Subject: [PATCH] Core: Give each input device its own hotkeys
+
+Hotkeys used to be read from one device, so they had to be moved to
+another controller by hand. There is now one set of hotkeys per device,
+and all sets are active at the same time. The existing hotkeys are kept
+as the first set.
+
+Each set can have a button that must be held for its other hotkeys to
+work, like in RetroArch. While it is held, the game doesn't receive the
+buttons and sticks of that device.
+
+Selecting a device in the hotkey settings shows its set. A new set starts
+with a default layout for gamepads and Wii Remotes. The windows of the
+emulated controllers have a button that opens the hotkeys of their device.
+
+Real Wii Remotes that a game uses directly are now also input devices
+with buttons only, so that they can have hotkeys.
+---
+ Source/Android/jni/HotkeyScheduler.cpp        |   2 +-
+ .../Core/Core/HW/WiimoteReal/WiimoteReal.cpp  |  20 +-
+ Source/Core/Core/HotkeyManager.cpp            | 274 +++++++++++++++++-
+ Source/Core/Core/HotkeyManager.h              |  42 ++-
+ .../DolphinQt/Config/Mapping/Hotkey3D.cpp     |   4 +-
+ .../Mapping/HotkeyControllerProfile.cpp       |   8 +-
+ .../Config/Mapping/HotkeyDebugging.cpp        |  11 +-
+ .../DolphinQt/Config/Mapping/HotkeyGBA.cpp    |   8 +-
+ .../Config/Mapping/HotkeyGeneral.cpp          |  21 +-
+ .../Config/Mapping/HotkeyGraphics.cpp         |  15 +-
+ .../DolphinQt/Config/Mapping/HotkeyStates.cpp |   4 +-
+ .../Config/Mapping/HotkeyStatesOther.cpp      |  12 +-
+ .../DolphinQt/Config/Mapping/HotkeyTAS.cpp    |   6 +-
+ .../DolphinQt/Config/Mapping/HotkeyUSBEmu.cpp |   4 +-
+ .../DolphinQt/Config/Mapping/HotkeyWii.cpp    |   3 +-
+ .../Config/Mapping/MappingWindow.cpp          | 117 +++++++-
+ .../DolphinQt/Config/Mapping/MappingWindow.h  |   7 +-
+ Source/Core/DolphinQt/HotkeyScheduler.cpp     |   3 +
+ Source/Core/DolphinQt/MainWindow.cpp          |   3 +
+ .../ControlReference/ExpressionParser.cpp     |  10 +
+ .../ControllerInterface/CoreDevice.h          |  10 +
+ .../Wiimote/WiimoteController.cpp             | 109 +++++++
+ .../Wiimote/WiimoteController.h               |  10 +
+ Source/Core/InputCommon/InputConfig.cpp       |   4 +-
+ 24 files changed, 631 insertions(+), 76 deletions(-)
+
+diff --git a/Source/Android/jni/HotkeyScheduler.cpp b/Source/Android/jni/HotkeyScheduler.cpp
+index cec3f2d..43381b9 100644
+--- a/Source/Android/jni/HotkeyScheduler.cpp
++++ b/Source/Android/jni/HotkeyScheduler.cpp
+@@ -60,7 +60,7 @@ bool IsAnyHotkeySet()
+     const int group = hotkeys->FindGroupByID(hotkey);
+     const int index = hotkeys->GetIndexForGroup(group, hotkey);
+     const auto* const control_group =
+-        HotkeyManagerEmu::GetHotkeyGroup(static_cast<HotkeyGroup>(group));
++        HotkeyManagerEmu::GetHotkeyGroup(static_cast<HotkeyGroup>(group), 0);
+ 
+     if (!control_group->controls[index]->control_ref->GetExpression().empty())
+       return true;
+diff --git a/Source/Core/Core/HW/WiimoteReal/WiimoteReal.cpp b/Source/Core/Core/HW/WiimoteReal/WiimoteReal.cpp
+index 8f2dff9..4dfe718 100644
+--- a/Source/Core/Core/HW/WiimoteReal/WiimoteReal.cpp
++++ b/Source/Core/Core/HW/WiimoteReal/WiimoteReal.cpp
+@@ -110,8 +110,14 @@ void ProcessWiimotePool()
+   std::lock_guard lk(g_wiimotes_mutex);
+ 
+   for (u32 index = 0; index != MAX_WIIMOTES; ++index)
++  {
+     TryToFillWiimoteSlot(index);
+ 
++    // This also adds it again after all devices were refreshed.
++    if (g_wiimotes[index])
++      ciface::WiimoteController::AddRealWiimoteDevice(index);
++  }
++
+   if (Config::Get(Config::MAIN_CONNECT_WIIMOTES_FOR_CONTROLLER_INTERFACE))
+   {
+     for (auto& entry : s_wiimote_pool)
+@@ -278,6 +284,9 @@ bool Wiimote::Read()
+   Report rpt(MAX_PAYLOAD);
+   auto const result = IORead(rpt.data());
+ 
++  if (m_index < MAX_WIIMOTES && result > 0)
++    ciface::WiimoteController::HandleRealWiimoteReport(m_index, {rpt.data(), size_t(result)});
++
+   // Drop the report if not connected.
+   if (m_is_linked && result > 0)
+   {
+@@ -437,11 +446,14 @@ void Wiimote::Update(const WiimoteEmu::DesiredWiimoteState& target_state)
+   const bool repeat_reports_to_maintain_200hz =
+       Config::Get(Config::MAIN_REAL_WII_REMOTE_REPEAT_REPORTS);
+ 
+-  const Report& rpt = ProcessReadQueue(repeat_reports_to_maintain_200hz);
++  Report& rpt = ProcessReadQueue(repeat_reports_to_maintain_200hz);
+ 
+   if (rpt.empty())
+     return;
+ 
++  if (m_index < MAX_WIIMOTES)
++    ciface::WiimoteController::FilterRealWiimoteReport(m_index, rpt);
++
+   InterruptCallback(rpt.front(), rpt.data() + REPORT_HID_HEADER_SIZE,
+                     u32(rpt.size() - REPORT_HID_HEADER_SIZE));
+ }
+@@ -959,6 +971,9 @@ static void HandleWiimoteDisconnect(int index)
+   // to prevent WiimoteDevice from having a dangling HIDWiimote pointer.
+   const auto temp_real_wiimote = std::move(g_wiimotes[index]);
+   WiimoteCommon::UpdateSource(index);
++
++  if (index < MAX_WIIMOTES)
++    ciface::WiimoteController::DisconnectRealWiimoteDevice(index);
+ }
+ 
+ // This is called from the GUI thread
+@@ -1010,7 +1025,10 @@ void HandleWiimoteSourceChange(unsigned int index)
+     const bool is_balance_board = index == WIIMOTE_BALANCE_BOARD;
+ 
+     if (removed_wiimote != nullptr && !is_balance_board)
++    {
+       AddWiimoteToPool(std::move(removed_wiimote));
++      ciface::WiimoteController::DisconnectRealWiimoteDevice(index);
++    }
+   }
+   g_controller_interface.PlatformPopulateDevices([] { ProcessWiimotePool(); });
+ }
+diff --git a/Source/Core/Core/HotkeyManager.cpp b/Source/Core/Core/HotkeyManager.cpp
+index cb65e24..9cdff86 100644
+--- a/Source/Core/Core/HotkeyManager.cpp
++++ b/Source/Core/Core/HotkeyManager.cpp
+@@ -5,7 +5,10 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
++#include <initializer_list>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include <fmt/format.h>
+@@ -213,6 +216,13 @@ static bool s_enabled;
+ 
+ static InputConfig s_config("Hotkeys", _trans("Hotkeys"), "Hotkeys", "Hotkeys");
+ 
++static void ClearStatus(HotkeyStatus* status, bool ignore_focus);
++
++static HotkeyManager* GetSet(int set)
++{
++  return static_cast<HotkeyManager*>(s_config.GetController(set));
++}
++
+ InputConfig* GetConfig()
+ {
+   return &s_config;
+@@ -220,8 +230,16 @@ InputConfig* GetConfig()
+ 
+ void GetStatus(bool ignore_focus)
+ {
+-  // Get input
+-  static_cast<HotkeyManager*>(s_config.GetController(0))->GetInput(&s_hotkey, ignore_focus);
++  ClearStatus(&s_hotkey, ignore_focus);
++
++  for (int set = 0; set != s_config.GetControllerCount(); ++set)
++    GetSet(set)->GetInput(&s_hotkey, ignore_focus);
++}
++
++void UnblockGameInput()
++{
++  for (int set = 0; set != s_config.GetControllerCount(); ++set)
++    GetSet(set)->UnblockGameInput();
+ }
+ 
+ bool IsEnabled()
+@@ -236,9 +254,8 @@ void Enable(bool enable_toggle)
+ 
+ bool IsPressed(int id, bool held)
+ {
+-  unsigned int group = static_cast<HotkeyManager*>(s_config.GetController(0))->FindGroupByID(id);
+-  unsigned int group_key =
+-      static_cast<HotkeyManager*>(s_config.GetController(0))->GetIndexForGroup(group, id);
++  unsigned int group = GetSet(0)->FindGroupByID(id);
++  unsigned int group_key = GetSet(0)->GetIndexForGroup(group, id);
+   if (s_hotkey.button[group] & (1 << group_key))
+   {
+     const bool pressed = !!(s_hotkey_down[group] & (1 << group_key));
+@@ -257,7 +274,10 @@ bool IsPressed(int id, bool held)
+ void Initialize()
+ {
+   if (s_config.ControllersNeedToBeCreated())
+-    s_config.CreateController<HotkeyManager>();
++  {
++    for (int set = 0; set != MAX_HOTKEY_SETS; ++set)
++      s_config.CreateController<HotkeyManager>(set);
++  }
+ 
+   s_config.RegisterHotplugCallback();
+ 
+@@ -269,14 +289,79 @@ void Initialize()
+   s_enabled = true;
+ }
+ 
++// A set without a device is unused. The first set is always in use.
++static void ClearSetDevices()
++{
++  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
++  for (int set = 1; set != s_config.GetControllerCount(); ++set)
++    GetSet(set)->SetDefaultDevice(ciface::Core::DeviceQualifier{});
++}
++
+ void LoadConfig()
+ {
+-  s_config.LoadConfig();
++  // Loading doesn't change the device of a set that isn't in the file.
++  ClearSetDevices();
++
++  // Without a file, all sets are given the default device.
++  if (!s_config.LoadConfig())
++    ClearSetDevices();
++}
++
++ControllerEmu::ControlGroup* GetHotkeyGroup(HotkeyGroup group, int set)
++{
++  return GetSet(set)->GetHotkeyGroup(group);
+ }
+ 
+-ControllerEmu::ControlGroup* GetHotkeyGroup(HotkeyGroup group)
++ControllerEmu::ControlGroup* GetHoldGroup(int set)
+ {
+-  return static_cast<HotkeyManager*>(s_config.GetController(0))->GetHotkeyGroup(group);
++  return GetSet(set)->GetHoldGroup();
++}
++
++int GetOrCreateSet(const std::string& device)
++{
++  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
++
++  const int count = s_config.GetControllerCount();
++  for (int set = 0; set != count; ++set)
++  {
++    if (GetSet(set)->GetDefaultDevice().ToString() == device)
++      return set;
++  }
++
++  int new_set = -1;
++  for (int set = 1; set != count; ++set)
++  {
++    if (GetSet(set)->GetDefaultDevice().ToString().empty())
++    {
++      new_set = set;
++      break;
++    }
++
++    // Otherwise, take one that the user has cleared.
++    if (new_set == -1 && !GetSet(set)->HasAnyMapping())
++      new_set = set;
++  }
++
++  if (new_set != -1)
++  {
++    GetSet(new_set)->SetDefaultDevice(device);
++    GetSet(new_set)->LoadDefaults(g_controller_interface);
++  }
++
++  return new_set;
++}
++
++std::vector<std::string> GetDevicesWithSets()
++{
++  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
++
++  std::vector<std::string> devices;
++  for (int set = 0; set != s_config.GetControllerCount(); ++set)
++  {
++    if (auto device = GetSet(set)->GetDefaultDevice().ToString(); !device.empty())
++      devices.emplace_back(std::move(device));
++  }
++  return devices;
+ }
+ 
+ void Shutdown()
+@@ -330,8 +415,23 @@ constexpr std::array<HotkeyGroupInfo, NUM_HOTKEY_GROUPS> s_groups_info = {
+      {_trans("GBA Window Size"), HK_GBA_1X, HK_GBA_4X, true},
+      {_trans("USB Emulation Devices"), HK_SKYLANDERS_PORTAL, HK_INFINITY_BASE}}};
+ 
+-HotkeyManager::HotkeyManager()
++namespace HotkeyManagerEmu
++{
++static void ClearStatus(HotkeyStatus* status, bool ignore_focus)
++{
++  for (std::size_t group = 0; group < s_groups_info.size(); group++)
++  {
++    if (s_groups_info[group].ignore_focus == ignore_focus)
++      status->button[group] = 0;
++  }
++}
++}  // namespace HotkeyManagerEmu
++
++HotkeyManager::HotkeyManager(int index) : m_index(index)
+ {
++  groups.emplace_back(m_hold_group = new ControllerEmu::Buttons(_trans("Hotkey Button")));
++  m_hold_group->AddInput(ControllerEmu::Translatability::Translate, _trans("Hold to Enable"));
++
+   for (std::size_t group = 0; group < m_hotkey_groups.size(); group++)
+   {
+     m_hotkey_groups[group] =
+@@ -350,7 +450,8 @@ HotkeyManager::~HotkeyManager()
+ 
+ std::string HotkeyManager::GetName() const
+ {
+-  return "Hotkeys";
++  // The first one has the name that was used when there was only one set.
++  return m_index == 0 ? "Hotkeys" : fmt::format("Hotkeys{}", m_index + 1);
+ }
+ 
+ InputConfig* HotkeyManager::GetConfig() const
+@@ -365,6 +466,23 @@ void HotkeyManager::GetInput(HotkeyStatus* kb, bool ignore_focus)
+     bitmasks[key] = static_cast<u32>(1 << key);
+ 
+   const auto lock = GetStateLock();
++
++  // Unused set.
++  if (m_index != 0 && GetDefaultDevice().name.empty())
++  {
++    UnblockGameInput();
++    return;
++  }
++
++  // This checks the expression and not if it is bound, or else the hotkeys would work without the
++  // button while its device is disconnected.
++  const auto& hold_control = m_hold_group->controls[0];
++  const bool needs_hold = !hold_control->control_ref->GetExpression().empty();
++  const bool is_held = needs_hold && hold_control->GetState<bool>();
++  const bool just_held = is_held && !m_was_held[ignore_focus];
++  m_was_held[ignore_focus] = is_held;
++
++  bool any_pressed = false;
+   for (std::size_t group = 0; group < s_groups_info.size(); group++)
+   {
+     if (s_groups_info[group].ignore_focus != ignore_focus)
+@@ -372,9 +490,77 @@ void HotkeyManager::GetInput(HotkeyStatus* kb, bool ignore_focus)
+ 
+     const size_t group_count = (s_groups_info[group].last - s_groups_info[group].first) + 1;
+     ASSERT(group_count <= bitmasks.size());
+-    kb->button[group] = 0;
+-    m_keys[group]->GetState(&kb->button[group], bitmasks.data());
++    u32 pressed = 0;
++    m_keys[group]->GetState(&pressed, bitmasks.data());
++
++    if (needs_hold)
++    {
++      // Buttons that are pressed for the game don't become hotkeys when the button is held later.
++      m_ignored[group] = just_held ? pressed : (m_ignored[group] & pressed);
++      pressed &= ~m_ignored[group];
++      any_pressed |= pressed != 0;
++      if (!is_held)
++        continue;
++    }
++
++    kb->button[group] |= pressed;
+   }
++
++  if (ignore_focus)
++    return;
++
++  // Like in RetroArch, the game still receives a short press of the hotkey button itself.
++  constexpr auto BLOCK_DELAY = std::chrono::milliseconds{80};
++
++  if (just_held)
++    m_hold_start_time = Clock::now();
++
++  if (is_held)
++    SetGameInputBlocked(any_pressed || (Clock::now() - m_hold_start_time) >= BLOCK_DELAY);
++  else
++    // If the hotkey button is released first, wait for the other one.
++    SetGameInputBlocked(m_is_blocking && any_pressed);
++}
++
++void HotkeyManager::SetGameInputBlocked(bool blocked)
++{
++  if (m_is_blocking == blocked)
++    return;
++
++  m_is_blocking = blocked;
++
++  if (const auto device = m_blocked_device.lock())
++    device->SetGameInputBlocked(false);
++  m_blocked_device.reset();
++
++  if (!blocked)
++    return;
++
++  if (const auto device = g_controller_interface.FindDevice(GetDefaultDevice()))
++  {
++    device->SetGameInputBlocked(true);
++    m_blocked_device = device;
++  }
++}
++
++void HotkeyManager::UnblockGameInput()
++{
++  const auto lock = GetStateLock();
++  SetGameInputBlocked(false);
++}
++
++bool HotkeyManager::HasAnyMapping() const
++{
++  return std::ranges::any_of(groups, [](const auto& group) {
++    return std::ranges::any_of(group->controls, [](const auto& control) {
++      return !control->control_ref->GetExpression().empty();
++    });
++  });
++}
++
++ControllerEmu::ControlGroup* HotkeyManager::GetHoldGroup() const
++{
++  return m_hold_group;
+ }
+ 
+ ControllerEmu::ControlGroup* HotkeyManager::GetHotkeyGroup(HotkeyGroup group) const
+@@ -397,13 +583,69 @@ int HotkeyManager::GetIndexForGroup(int group, int id) const
+ 
+ void HotkeyManager::LoadDefaults(const ControllerInterface& ciface)
+ {
++  // Keep the device, as the hotkeys belong to it.
++  const auto device_qualifier = GetDefaultDevice();
+   EmulatedController::LoadDefaults(ciface);
+ 
++  if (device_qualifier.name.empty())
++  {
++    LoadKeyboardDefaults();
++    return;
++  }
++
++  SetDefaultDevice(device_qualifier);
++
++  const auto device = ciface.FindDevice(device_qualifier);
++  if (!device)
++    return;
++
++  // Only the keyboard and mouse have this priority.
++  if (device->GetSortPriority() == ciface::Core::Device::DEFAULT_DEVICE_SORT_PRIORITY)
++    LoadKeyboardDefaults();
++  else
++    LoadControllerDefaults(*device);
++}
++
++void HotkeyManager::SetHotkeyExpression(int id, const std::string& expression)
++{
++  const int group = FindGroupByID(id);
++  m_keys[group]->SetControlExpression(GetIndexForGroup(group, id), expression);
++}
++
++void HotkeyManager::LoadControllerDefaults(const ciface::Core::Device& device)
++{
++  // Uses the first of the names that the device has. They depend on the input backend.
++  const auto find_input = [&device](std::initializer_list<const char*> names) -> std::string {
++    for (const char* name : names)
++    {
++      if (device.FindInput(name))
++        return fmt::format("`{}`", name);
++    }
++    return {};
++  };
++
++  // None of these would be safe without a button to hold.
++  const auto hold = find_input({"Back", "View", "Select", "Share", "-"});
++  if (hold.empty())
++    return;
++  m_hold_group->SetControlExpression(0, hold);
++
++  // Mostly the same buttons that RetroArch uses.
++  SetHotkeyExpression(HK_STOP, find_input({"Start", "Menu", "Options", "+"}));
++  SetHotkeyExpression(HK_PLAY_PAUSE, find_input({"Button S", "Button A", "A"}));
++  SetHotkeyExpression(HK_SCREENSHOT, find_input({"Button W", "Button X"}));
++  SetHotkeyExpression(HK_TOGGLE_THROTTLE, find_input({"Trigger R", "B"}));
++  SetHotkeyExpression(HK_LOAD_STATE_SLOT_SELECTED, find_input({"Shoulder L", "Bumper L", "1"}));
++  SetHotkeyExpression(HK_SAVE_STATE_SLOT_SELECTED, find_input({"Shoulder R", "Bumper R", "2"}));
++  SetHotkeyExpression(HK_DECREMENT_SELECTED_STATE_SLOT, find_input({"Pad W", "Left"}));
++  SetHotkeyExpression(HK_INCREMENT_SELECTED_STATE_SLOT, find_input({"Pad E", "Right"}));
++}
++
++void HotkeyManager::LoadKeyboardDefaults()
++{
+ #ifndef ANDROID
+   auto set_key_expression = [this](int index, const std::string& expression) {
+-    m_keys[FindGroupByID(index)]
+-        ->controls[GetIndexForGroup(FindGroupByID(index), index)]
+-        ->control_ref->SetExpression(expression);
++    SetHotkeyExpression(index, expression);
+   };
+ 
+   auto hotkey_string = [](std::vector<std::string> inputs) {
+diff --git a/Source/Core/Core/HotkeyManager.h b/Source/Core/Core/HotkeyManager.h
+index 34bfe38..684c226 100644
+--- a/Source/Core/Core/HotkeyManager.h
++++ b/Source/Core/Core/HotkeyManager.h
+@@ -4,7 +4,9 @@
+ #pragma once
+ 
+ #include <array>
++#include <memory>
+ #include <string>
++#include <vector>
+ 
+ #include "Common/CommonTypes.h"
+ #include "InputCommon/ControllerEmu/ControllerEmu.h"
+@@ -232,23 +234,48 @@ struct HotkeyStatus
+   s8 err;
+ };
+ 
++// A set of hotkeys for one input device.
+ class HotkeyManager : public ControllerEmu::EmulatedController
+ {
+ public:
+-  HotkeyManager();
++  explicit HotkeyManager(int index);
+   ~HotkeyManager() override;
+ 
++  // Adds the hotkeys that are pressed in this set to those that are already in "hk".
+   void GetInput(HotkeyStatus* hk, bool ignore_focus);
++  // Lets the game receive this device's inputs again if a hotkey was being used.
++  void UnblockGameInput();
++  bool HasAnyMapping() const;
+   std::string GetName() const override;
+   InputConfig* GetConfig() const override;
+   ControllerEmu::ControlGroup* GetHotkeyGroup(HotkeyGroup group) const;
++  ControllerEmu::ControlGroup* GetHoldGroup() const;
+   int FindGroupByID(int id) const;
+   int GetIndexForGroup(int group, int id) const;
+   void LoadDefaults(const ControllerInterface& ciface) override;
+ 
+ private:
++  void SetHotkeyExpression(int id, const std::string& expression);
++  void LoadKeyboardDefaults();
++  void LoadControllerDefaults(const ciface::Core::Device& device);
++  void SetGameInputBlocked(bool blocked);
++
++  const int m_index;
+   std::array<ControllerEmu::Buttons*, NUM_HOTKEY_GROUPS> m_keys{};
+   std::array<ControllerEmu::ControlGroup*, NUM_HOTKEY_GROUPS> m_hotkey_groups{};
++
++  // The button that has to be held for the other hotkeys of this set to work, if it is mapped.
++  ControllerEmu::Buttons* m_hold_group;
++
++  // The hotkeys that need focus and those that don't are read separately.
++  std::array<bool, 2> m_was_held{};
++  // Hotkeys that were already pressed before the button was held. Ignored until they're released.
++  std::array<u32, NUM_HOTKEY_GROUPS> m_ignored{};
++
++  Clock::time_point m_hold_start_time{};
++  // Set while the game doesn't receive the inputs of this device.
++  std::weak_ptr<ciface::Core::Device> m_blocked_device;
++  bool m_is_blocking = false;
+ };
+ 
+ namespace HotkeyManagerEmu
+@@ -257,10 +284,21 @@ void Initialize();
+ void Shutdown();
+ void LoadConfig();
+ 
++// Each input device can have its own set of hotkeys. All of them are active at the same time.
++constexpr int MAX_HOTKEY_SETS = 16;
++
+ InputConfig* GetConfig();
+-ControllerEmu::ControlGroup* GetHotkeyGroup(HotkeyGroup group);
++ControllerEmu::ControlGroup* GetHotkeyGroup(HotkeyGroup group, int set);
++ControllerEmu::ControlGroup* GetHoldGroup(int set);
++// Returns the set for the device. If there is none yet, one with default hotkeys is created.
++// Returns -1 if every set is in use.
++int GetOrCreateSet(const std::string& device);
++// Returns the devices that have a set, whether they are connected or not.
++std::vector<std::string> GetDevicesWithSets();
+ void GetStatus(bool ignore_focus);
+ bool IsEnabled();
+ void Enable(bool enable_toggle);
++// To be called instead of GetStatus while hotkeys are disabled.
++void UnblockGameInput();
+ bool IsPressed(int Id, bool held);
+ }  // namespace HotkeyManagerEmu
+diff --git a/Source/Core/DolphinQt/Config/Mapping/Hotkey3D.cpp b/Source/Core/DolphinQt/Config/Mapping/Hotkey3D.cpp
+index 226a66d..b2ccda1 100644
+--- a/Source/Core/DolphinQt/Config/Mapping/Hotkey3D.cpp
++++ b/Source/Core/DolphinQt/Config/Mapping/Hotkey3D.cpp
+@@ -19,10 +19,10 @@ void Hotkey3D::CreateMainLayout()
+ 
+   m_main_layout->addWidget(
+       // i18n: Stereoscopic 3D
+-      CreateGroupBox(tr("3D"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_3D_TOGGLE)));
++      CreateGroupBox(tr("3D"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_3D_TOGGLE, GetPort())));
+   m_main_layout->addWidget(
+       // i18n: Stereoscopic 3D
+-      CreateGroupBox(tr("3D Depth"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_3D_DEPTH)));
++      CreateGroupBox(tr("3D Depth"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_3D_DEPTH, GetPort())));
+ 
+   setLayout(m_main_layout);
+ }
+diff --git a/Source/Core/DolphinQt/Config/Mapping/HotkeyControllerProfile.cpp b/Source/Core/DolphinQt/Config/Mapping/HotkeyControllerProfile.cpp
+index 07a7fd0..03c6d06 100644
+--- a/Source/Core/DolphinQt/Config/Mapping/HotkeyControllerProfile.cpp
++++ b/Source/Core/DolphinQt/Config/Mapping/HotkeyControllerProfile.cpp
+@@ -19,22 +19,22 @@ void HotkeyControllerProfile::CreateMainLayout()
+ 
+   main_layout->addWidget(
+       CreateGroupBox(tr("Wii Remote %1").arg(1),
+-                     HotkeyManagerEmu::GetHotkeyGroup(HKGP_CONTROLLER_PROFILE_1)),
++                     HotkeyManagerEmu::GetHotkeyGroup(HKGP_CONTROLLER_PROFILE_1, GetPort())),
+       0, 0);
+ 
+   main_layout->addWidget(
+       CreateGroupBox(tr("Wii Remote %1").arg(2),
+-                     HotkeyManagerEmu::GetHotkeyGroup(HKGP_CONTROLLER_PROFILE_2)),
++                     HotkeyManagerEmu::GetHotkeyGroup(HKGP_CONTROLLER_PROFILE_2, GetPort())),
+       0, 1);
+ 
+   main_layout->addWidget(
+       CreateGroupBox(tr("Wii Remote %1").arg(3),
+-                     HotkeyManagerEmu::GetHotkeyGroup(HKGP_CONTROLLER_PROFILE_3)),
++                     HotkeyManagerEmu::GetHotkeyGroup(HKGP_CONTROLLER_PROFILE_3, GetPort())),
+       1, 0);
+ 
+   main_layout->addWidget(
+       CreateGroupBox(tr("Wii Remote %1").arg(4),
+-                     HotkeyManagerEmu::GetHotkeyGroup(HKGP_CONTROLLER_PROFILE_4)),
++                     HotkeyManagerEmu::GetHotkeyGroup(HKGP_CONTROLLER_PROFILE_4, GetPort())),
+       1, 1);
+ 
+   setLayout(main_layout);
+diff --git a/Source/Core/DolphinQt/Config/Mapping/HotkeyDebugging.cpp b/Source/Core/DolphinQt/Config/Mapping/HotkeyDebugging.cpp
+index 1bafddd..e4d0993 100644
+--- a/Source/Core/DolphinQt/Config/Mapping/HotkeyDebugging.cpp
++++ b/Source/Core/DolphinQt/Config/Mapping/HotkeyDebugging.cpp
+@@ -18,12 +18,15 @@ void HotkeyDebugging::CreateMainLayout()
+   m_main_layout = new QGridLayout();
+ 
+   m_main_layout->addWidget(
+-      CreateGroupBox(tr("Stepping"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_STEPPING)), 0, 0, -1, 1);
++      CreateGroupBox(tr("Stepping"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_STEPPING, GetPort())), 0,
++      0, -1, 1);
+ 
+   m_main_layout->addWidget(
+-      CreateGroupBox(tr("Program Counter"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_PC)), 0, 1);
+-  m_main_layout->addWidget(
+-      CreateGroupBox(tr("Breakpoint"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_BREAKPOINT)), 1, 1);
++      CreateGroupBox(tr("Program Counter"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_PC, GetPort())),
++      0, 1);
++  m_main_layout->addWidget(CreateGroupBox(tr("Breakpoint"), HotkeyManagerEmu::GetHotkeyGroup(
++                                                                HKGP_BREAKPOINT, GetPort())),
++                           1, 1);
+ 
+   setLayout(m_main_layout);
+ }
+diff --git a/Source/Core/DolphinQt/Config/Mapping/HotkeyGBA.cpp b/Source/Core/DolphinQt/Config/Mapping/HotkeyGBA.cpp
+index 39922a3..47f5f50 100644
+--- a/Source/Core/DolphinQt/Config/Mapping/HotkeyGBA.cpp
++++ b/Source/Core/DolphinQt/Config/Mapping/HotkeyGBA.cpp
+@@ -18,11 +18,11 @@ void HotkeyGBA::CreateMainLayout()
+   m_main_layout = new QHBoxLayout();
+ 
+   m_main_layout->addWidget(
+-      CreateGroupBox(tr("Core"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_GBA_CORE)));
++      CreateGroupBox(tr("Core"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_GBA_CORE, GetPort())));
+   m_main_layout->addWidget(
+-      CreateGroupBox(tr("Volume"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_GBA_VOLUME)));
+-  m_main_layout->addWidget(
+-      CreateGroupBox(tr("Window Size"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_GBA_SIZE)));
++      CreateGroupBox(tr("Volume"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_GBA_VOLUME, GetPort())));
++  m_main_layout->addWidget(CreateGroupBox(
++      tr("Window Size"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_GBA_SIZE, GetPort())));
+ 
+   setLayout(m_main_layout);
+ }
+diff --git a/Source/Core/DolphinQt/Config/Mapping/HotkeyGeneral.cpp b/Source/Core/DolphinQt/Config/Mapping/HotkeyGeneral.cpp
+index 5f8d044..0db0d8c 100644
+--- a/Source/Core/DolphinQt/Config/Mapping/HotkeyGeneral.cpp
++++ b/Source/Core/DolphinQt/Config/Mapping/HotkeyGeneral.cpp
+@@ -3,8 +3,10 @@
+ 
+ #include "DolphinQt/Config/Mapping/HotkeyGeneral.h"
+ 
++#include <QFormLayout>
+ #include <QGridLayout>
+ #include <QGroupBox>
++#include <QLabel>
+ 
+ #include "Core/HotkeyManager.h"
+ 
+@@ -17,13 +19,24 @@ void HotkeyGeneral::CreateMainLayout()
+ {
+   m_main_layout = new QGridLayout;
+ 
+-  m_main_layout->addWidget(
+-      CreateGroupBox(tr("General"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_GENERAL)), 0, 0, -1, 1);
++  auto* const hold_box =
++      CreateGroupBox(tr("Hotkey Button"), HotkeyManagerEmu::GetHoldGroup(GetPort()));
++  auto* const hold_description =
++      new QLabel(tr("If you set this, the other hotkeys of this device only work while you hold "
++                    "this button, and the game ignores the device's buttons in the meantime."));
++  hold_description->setWordWrap(true);
++  static_cast<QFormLayout*>(hold_box->layout())->addRow(hold_description);
++  m_main_layout->addWidget(hold_box, 0, 1);
+ 
+   m_main_layout->addWidget(
+-      CreateGroupBox(tr("Volume"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_VOLUME)), 0, 1);
++      CreateGroupBox(tr("General"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_GENERAL, GetPort())), 0,
++      0, -1, 1);
++
+   m_main_layout->addWidget(
+-      CreateGroupBox(tr("Emulation Speed"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_SPEED)), 1, 1);
++      CreateGroupBox(tr("Volume"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_VOLUME, GetPort())), 1, 1);
++  m_main_layout->addWidget(CreateGroupBox(tr("Emulation Speed"),
++                                          HotkeyManagerEmu::GetHotkeyGroup(HKGP_SPEED, GetPort())),
++                           2, 1);
+ 
+   setLayout(m_main_layout);
+ }
+diff --git a/Source/Core/DolphinQt/Config/Mapping/HotkeyGraphics.cpp b/Source/Core/DolphinQt/Config/Mapping/HotkeyGraphics.cpp
+index c065844..cb12b43 100644
+--- a/Source/Core/DolphinQt/Config/Mapping/HotkeyGraphics.cpp
++++ b/Source/Core/DolphinQt/Config/Mapping/HotkeyGraphics.cpp
+@@ -17,14 +17,17 @@ void HotkeyGraphics::CreateMainLayout()
+ {
+   m_main_layout = new QGridLayout();
+ 
+-  m_main_layout->addWidget(CreateGroupBox(tr("Graphics Toggles"),
+-                                          HotkeyManagerEmu::GetHotkeyGroup(HKGP_GRAPHICS_TOGGLES)),
+-                           0, 0, -1, 1);
+-
+   m_main_layout->addWidget(
+-      CreateGroupBox(tr("FreeLook"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_FREELOOK)), 0, 1);
++      CreateGroupBox(tr("Graphics Toggles"),
++                     HotkeyManagerEmu::GetHotkeyGroup(HKGP_GRAPHICS_TOGGLES, GetPort())),
++      0, 0, -1, 1);
++
+   m_main_layout->addWidget(
+-      CreateGroupBox(tr("Internal Resolution"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_IR)), 1, 1);
++      CreateGroupBox(tr("FreeLook"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_FREELOOK, GetPort())), 0,
++      1);
++  m_main_layout->addWidget(CreateGroupBox(tr("Internal Resolution"),
++                                          HotkeyManagerEmu::GetHotkeyGroup(HKGP_IR, GetPort())),
++                           1, 1);
+ 
+   setLayout(m_main_layout);
+ }
+diff --git a/Source/Core/DolphinQt/Config/Mapping/HotkeyStates.cpp b/Source/Core/DolphinQt/Config/Mapping/HotkeyStates.cpp
+index bfb88ed..f4e14ad 100644
+--- a/Source/Core/DolphinQt/Config/Mapping/HotkeyStates.cpp
++++ b/Source/Core/DolphinQt/Config/Mapping/HotkeyStates.cpp
+@@ -18,9 +18,9 @@ void HotkeyStates::CreateMainLayout()
+   m_main_layout = new QHBoxLayout();
+ 
+   m_main_layout->addWidget(
+-      CreateGroupBox(tr("Save"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_SAVE_STATE)));
++      CreateGroupBox(tr("Save"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_SAVE_STATE, GetPort())));
+   m_main_layout->addWidget(
+-      CreateGroupBox(tr("Load"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_LOAD_STATE)));
++      CreateGroupBox(tr("Load"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_LOAD_STATE, GetPort())));
+ 
+   setLayout(m_main_layout);
+ }
+diff --git a/Source/Core/DolphinQt/Config/Mapping/HotkeyStatesOther.cpp b/Source/Core/DolphinQt/Config/Mapping/HotkeyStatesOther.cpp
+index 6b9cade..6533335 100644
+--- a/Source/Core/DolphinQt/Config/Mapping/HotkeyStatesOther.cpp
++++ b/Source/Core/DolphinQt/Config/Mapping/HotkeyStatesOther.cpp
+@@ -17,12 +17,12 @@ void HotkeyStatesOther::CreateMainLayout()
+ {
+   auto* layout = new QHBoxLayout;
+ 
+-  layout->addWidget(
+-      CreateGroupBox(tr("Select Last State"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_SELECT_STATE)));
+-  layout->addWidget(CreateGroupBox(tr("Load Last State"),
+-                                   HotkeyManagerEmu::GetHotkeyGroup(HKGP_LOAD_LAST_STATE)));
+-  layout->addWidget(
+-      CreateGroupBox(tr("Other State Hotkeys"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_STATE_MISC)));
++  layout->addWidget(CreateGroupBox(tr("Select Last State"),
++                                   HotkeyManagerEmu::GetHotkeyGroup(HKGP_SELECT_STATE, GetPort())));
++  layout->addWidget(CreateGroupBox(
++      tr("Load Last State"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_LOAD_LAST_STATE, GetPort())));
++  layout->addWidget(CreateGroupBox(tr("Other State Hotkeys"),
++                                   HotkeyManagerEmu::GetHotkeyGroup(HKGP_STATE_MISC, GetPort())));
+ 
+   setLayout(layout);
+ }
+diff --git a/Source/Core/DolphinQt/Config/Mapping/HotkeyTAS.cpp b/Source/Core/DolphinQt/Config/Mapping/HotkeyTAS.cpp
+index 8afd156..a19b677 100644
+--- a/Source/Core/DolphinQt/Config/Mapping/HotkeyTAS.cpp
++++ b/Source/Core/DolphinQt/Config/Mapping/HotkeyTAS.cpp
+@@ -17,10 +17,10 @@ void HotkeyTAS::CreateMainLayout()
+ {
+   m_main_layout = new QHBoxLayout();
+ 
++  m_main_layout->addWidget(CreateGroupBox(
++      tr("Frame Advance"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_FRAME_ADVANCE, GetPort())));
+   m_main_layout->addWidget(
+-      CreateGroupBox(tr("Frame Advance"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_FRAME_ADVANCE)));
+-  m_main_layout->addWidget(
+-      CreateGroupBox(tr("Movie"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_MOVIE)));
++      CreateGroupBox(tr("Movie"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_MOVIE, GetPort())));
+ 
+   setLayout(m_main_layout);
+ }
+diff --git a/Source/Core/DolphinQt/Config/Mapping/HotkeyUSBEmu.cpp b/Source/Core/DolphinQt/Config/Mapping/HotkeyUSBEmu.cpp
+index a92df83..27ece27 100644
+--- a/Source/Core/DolphinQt/Config/Mapping/HotkeyUSBEmu.cpp
++++ b/Source/Core/DolphinQt/Config/Mapping/HotkeyUSBEmu.cpp
+@@ -17,8 +17,8 @@ void HotkeyUSBEmu::CreateMainLayout()
+ {
+   m_main_layout = new QHBoxLayout();
+ 
+-  m_main_layout->addWidget(
+-      CreateGroupBox(tr("USB Device Emulation"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_USB_EMU)));
++  m_main_layout->addWidget(CreateGroupBox(
++      tr("USB Device Emulation"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_USB_EMU, GetPort())));
+ 
+   setLayout(m_main_layout);
+ }
+diff --git a/Source/Core/DolphinQt/Config/Mapping/HotkeyWii.cpp b/Source/Core/DolphinQt/Config/Mapping/HotkeyWii.cpp
+index 701a313..21cfb82 100644
+--- a/Source/Core/DolphinQt/Config/Mapping/HotkeyWii.cpp
++++ b/Source/Core/DolphinQt/Config/Mapping/HotkeyWii.cpp
+@@ -17,7 +17,8 @@ void HotkeyWii::CreateMainLayout()
+ {
+   m_main_layout = new QHBoxLayout();
+ 
+-  m_main_layout->addWidget(CreateGroupBox(tr("Wii"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_WII)));
++  m_main_layout->addWidget(
++      CreateGroupBox(tr("Wii"), HotkeyManagerEmu::GetHotkeyGroup(HKGP_WII, GetPort())));
+ 
+   setLayout(m_main_layout);
+ }
+diff --git a/Source/Core/DolphinQt/Config/Mapping/MappingWindow.cpp b/Source/Core/DolphinQt/Config/Mapping/MappingWindow.cpp
+index d52e950..87c7101 100644
+--- a/Source/Core/DolphinQt/Config/Mapping/MappingWindow.cpp
++++ b/Source/Core/DolphinQt/Config/Mapping/MappingWindow.cpp
+@@ -3,6 +3,10 @@
+ 
+ #include "DolphinQt/Config/Mapping/MappingWindow.h"
+ 
++#include <string>
++#include <utility>
++#include <vector>
++
+ #include <QAction>
+ #include <QCheckBox>
+ #include <QComboBox>
+@@ -10,6 +14,7 @@
+ #include <QDialogButtonBox>
+ #include <QGroupBox>
+ #include <QHBoxLayout>
++#include <QLabel>
+ #include <QPushButton>
+ #include <QScreen>
+ #include <QTabWidget>
+@@ -66,7 +71,7 @@
+ #include "InputCommon/InputConfig.h"
+ 
+ MappingWindow::MappingWindow(QWidget* parent, Type type, int port_num)
+-    : QDialog(parent), m_port(port_num)
++    : QDialog(parent), m_mapping_type(type), m_port(port_num)
+ {
+   setWindowTitle(tr("Port %1").arg(port_num + 1));
+ 
+@@ -204,6 +209,14 @@ void MappingWindow::CreateMainLayout()
+   m_config_layout->addWidget(m_profiles_box);
+ 
+   m_main_layout->addLayout(m_config_layout);
++  if (m_mapping_type == Type::MAPPING_HOTKEYS)
++  {
++    auto* const description =
++        new QLabel(tr("Every device has its own hotkeys, and they all work without switching. "
++                      "Select a device to see or change its hotkeys."));
++    description->setWordWrap(true);
++    m_main_layout->addWidget(description);
++  }
+   m_main_layout->addWidget(m_tab_widget);
+   m_main_layout->addWidget(m_button_box);
+ 
+@@ -231,6 +244,14 @@ void MappingWindow::ConnectWidgets()
+   connect(this, &QDialog::rejected, [this] { emit Save(); });
+   connect(m_button_box, &QDialogButtonBox::rejected, this, &QDialog::reject);
+ 
++  if (m_mapping_type != Type::MAPPING_HOTKEYS && m_mapping_type != Type::MAPPING_FREELOOK)
++  {
++    auto* const hotkeys_button =
++        m_button_box->addButton(tr("Hotkeys for This Device..."), QDialogButtonBox::ActionRole);
++    hotkeys_button->setAutoDefault(false);
++    connect(hotkeys_button, &QPushButton::clicked, this, &MappingWindow::OnConfigureHotkeys);
++  }
++
+   connect(m_tab_widget, &QTabWidget::currentChanged, this, &MappingWindow::CancelMapping);
+ }
+ 
+@@ -334,7 +355,11 @@ void MappingWindow::OnLoadProfilePressed()
+   Common::IniFile ini;
+   ini.Load(profile_path.toStdString());
+ 
++  const auto default_device = m_controller->GetDefaultDevice();
+   m_controller->LoadConfig(ini.GetOrCreateSection("Profile"));
++  // Hotkeys belong to a device, so a profile can be used to copy them to another one.
++  if (m_mapping_type == Type::MAPPING_HOTKEYS)
++    m_controller->SetDefaultDevice(default_device);
+   m_controller->UpdateReferences(g_controller_interface);
+   m_controller->GetConfig()->GenerateControllerTextures();
+ 
+@@ -379,12 +404,67 @@ void MappingWindow::OnSelectDevice(int)
+   // Original string is stored in the "user-data".
+   const auto device = m_devices_combo->currentData().toString().toStdString();
+ 
++  if (m_mapping_type == Type::MAPPING_HOTKEYS)
++  {
++    SelectHotkeyDevice(device);
++    return;
++  }
++
+   m_controller->SetDefaultDevice(device);
+ 
+   emit ConfigChanged();
+   m_controller->UpdateReferences(g_controller_interface);
+ }
+ 
++void MappingWindow::SelectHotkeyDevice(const std::string& device)
++{
++  const int set = HotkeyManagerEmu::GetOrCreateSet(device);
++  if (set == -1)
++  {
++    ModalMessageBox::critical(
++        this, tr("Error"),
++        tr("There are already hotkeys for %1 devices. Select one that you don't use anymore and "
++           "press Clear first.")
++            .arg(HotkeyManagerEmu::MAX_HOTKEY_SETS));
++    UpdateDeviceList();
++    return;
++  }
++
++  if (set == m_port)
++    return;
++
++  // The tabs are tied to the controls of one set, so they are created again.
++  // That reloads the settings, which means that they need to be saved first.
++  emit CancelMapping();
++  emit Save();
++
++  const int tab_index = m_tab_widget->currentIndex();
++  while (m_tab_widget->count() != 0)
++    delete m_tab_widget->widget(0);
++
++  m_port = set;
++  SetMappingType(Type::MAPPING_HOTKEYS);
++  m_tab_widget->setCurrentIndex(tab_index);
++
++  m_controller->UpdateReferences(g_controller_interface);
++
++  const auto lock = GetController()->GetStateLock();
++  emit ConfigChanged();
++}
++
++void MappingWindow::OnConfigureHotkeys()
++{
++  const auto device = m_controller->GetDefaultDevice().ToString();
++  if (device.empty())
++    return;
++
++  auto* const window = new MappingWindow(this, Type::MAPPING_HOTKEYS, 0);
++  window->setAttribute(Qt::WA_DeleteOnClose, true);
++  window->setWindowModality(Qt::WindowModality::WindowModal);
++  window->SelectHotkeyDevice(device);
++  window->show();
++}
++
+ bool MappingWindow::IsCreateOtherDeviceMappingsEnabled() const
+ {
+   return m_other_device_mappings->isChecked();
+@@ -419,31 +499,38 @@ void MappingWindow::UpdateDeviceList()
+ 
+   const auto default_device = m_controller->GetDefaultDevice().ToString();
+ 
++  // Devices that are in use but not currently attached.
++  std::vector<std::string> used_devices;
++  if (m_mapping_type == Type::MAPPING_HOTKEYS)
++    used_devices = HotkeyManagerEmu::GetDevicesWithSets();
+   if (!default_device.empty())
++    used_devices.push_back(default_device);
++
++  bool has_separator = false;
++  for (const auto& name : used_devices)
+   {
+-    const auto default_device_index =
+-        m_devices_combo->findText(QString::fromStdString(default_device));
++    const auto qname = QString::fromStdString(name);
++    if (m_devices_combo->findData(qname) != -1)
++      continue;
+ 
+-    if (default_device_index != -1)
+-    {
+-      m_devices_combo->setCurrentIndex(default_device_index);
+-    }
+-    else
+-    {
+-      // Selected device is not currently attached.
++    if (!std::exchange(has_separator, true))
+       m_devices_combo->insertSeparator(m_devices_combo->count());
+-      const auto qname = QString::fromStdString(default_device);
+-      m_devices_combo->addItem(QLatin1Char{'['} + tr("disconnected") + QStringLiteral("] ") + qname,
+-                               qname);
+-      m_devices_combo->setCurrentIndex(m_devices_combo->count() - 1);
+-    }
++
++    m_devices_combo->addItem(QLatin1Char{'['} + tr("disconnected") + QStringLiteral("] ") + qname,
++                             qname);
+   }
++
++  if (!default_device.empty())
++    m_devices_combo->setCurrentIndex(
++        m_devices_combo->findData(QString::fromStdString(default_device)));
+ }
+ 
+ void MappingWindow::SetMappingType(MappingWindow::Type type)
+ {
+   MappingWidget* widget;
+ 
++  m_mapping_type = type;
++
+   switch (type)
+   {
+   case Type::MAPPING_GC_GBA:
+diff --git a/Source/Core/DolphinQt/Config/Mapping/MappingWindow.h b/Source/Core/DolphinQt/Config/Mapping/MappingWindow.h
+index 40789b8..19e80db 100644
+--- a/Source/Core/DolphinQt/Config/Mapping/MappingWindow.h
++++ b/Source/Core/DolphinQt/Config/Mapping/MappingWindow.h
+@@ -3,6 +3,8 @@
+ 
+ #pragma once
+ 
++#include <string>
++
+ #include <QDialog>
+ #include <QString>
+ 
+@@ -58,6 +60,8 @@ public:
+   bool IsIterativeMappingEnabled() const;
+   void ShowExtensionMotionTabs(bool show);
+   void ActivateExtensionTab();
++  // Shows the hotkeys of the device. Only for MAPPING_HOTKEYS.
++  void SelectHotkeyDevice(const std::string& device);
+ 
+ signals:
+   // Emitted when config has changed so widgets can update to reflect the change.
+@@ -96,6 +100,7 @@ private:
+   void OnDefaultFieldsPressed();
+   void OnClearFieldsPressed();
+   void OnSelectDevice(int index);
++  void OnConfigureHotkeys();
+ 
+   ControllerEmu::EmulatedController* m_controller = nullptr;
+ 
+@@ -135,6 +140,6 @@ private:
+   const QString EXTENSION_MOTION_SIMULATION_TAB_NAME = tr("Extension Motion Simulation");
+ 
+   Type m_mapping_type;
+-  const int m_port;
++  int m_port;
+   InputConfig* m_config;
+ };
+diff --git a/Source/Core/DolphinQt/HotkeyScheduler.cpp b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+index 478454e..07eedaf 100644
+--- a/Source/Core/DolphinQt/HotkeyScheduler.cpp
++++ b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+@@ -156,7 +156,10 @@ void HotkeyScheduler::Run()
+     g_controller_interface.UpdateInput();
+ 
+     if (!HotkeyManagerEmu::IsEnabled())
++    {
++      HotkeyManagerEmu::UnblockGameInput();
+       continue;
++    }
+ 
+     Core::System& system = Core::System::GetInstance();
+     if (Core::GetState(system) != Core::State::Stopping)
+diff --git a/Source/Core/DolphinQt/MainWindow.cpp b/Source/Core/DolphinQt/MainWindow.cpp
+index 64a166e..17240ea 100644
+--- a/Source/Core/DolphinQt/MainWindow.cpp
++++ b/Source/Core/DolphinQt/MainWindow.cpp
+@@ -1415,6 +1415,9 @@ void MainWindow::ShowHotkeyDialog()
+     InstallHotkeyFilter(m_hotkey_window);
+   }
+ 
++  // The hotkeys may have been changed from the window of a controller.
++  emit m_hotkey_window->ConfigChanged();
++
+   m_hotkey_window->show();
+   m_hotkey_window->raise();
+   m_hotkey_window->activateWindow();
+diff --git a/Source/Core/InputCommon/ControlReference/ExpressionParser.cpp b/Source/Core/InputCommon/ControlReference/ExpressionParser.cpp
+index ee2e78d..d401112 100644
+--- a/Source/Core/InputCommon/ControlReference/ExpressionParser.cpp
++++ b/Source/Core/InputCommon/ControlReference/ExpressionParser.cpp
+@@ -18,6 +18,7 @@
+ #include "Common/StringUtil.h"
+ 
+ #include "InputCommon/ControlReference/FunctionExpression.h"
++#include "InputCommon/ControllerInterface/ControllerInterface.h"
+ 
+ namespace ciface::ExpressionParser
+ {
+@@ -297,6 +298,15 @@ public:
+     if (!m_input)
+       return 0.0;
+ 
++    // Hotkeys and the UI use the "Host" channel and always see the real state.
++    // Non-detectable inputs (motion, pointer) keep working, "all zeros" isn't a neutral state
++    // there.
++    if (m_device->IsGameInputBlocked() && m_input->IsDetectable() &&
++        ControllerInterface::GetCurrentInputChannel() != ciface::InputChannel::Host)
++    {
++      return 0.0;
++    }
++
+     // Note: Inputs may return negative values in situations where opposing directions are
+     // activated. We clamp off the negative values here.
+ 
+diff --git a/Source/Core/InputCommon/ControllerInterface/CoreDevice.h b/Source/Core/InputCommon/ControllerInterface/CoreDevice.h
+index c8be0ae..3a410ac 100644
+--- a/Source/Core/InputCommon/ControllerInterface/CoreDevice.h
++++ b/Source/Core/InputCommon/ControllerInterface/CoreDevice.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <chrono>
+ #include <limits>
+ #include <memory>
+@@ -152,6 +153,14 @@ public:
+   static constexpr int DEFAULT_DEVICE_SORT_PRIORITY = std::numeric_limits<int>::max();
+   virtual int GetSortPriority() const { return 0; }
+ 
++  // While set, the emulated controllers read this device's buttons and sticks as released.
++  // Used so that a game doesn't react to buttons that are pressed as part of a hotkey.
++  bool IsGameInputBlocked() const { return m_game_input_blocked.load(std::memory_order_relaxed); }
++  void SetGameInputBlocked(bool blocked)
++  {
++    m_game_input_blocked.store(blocked, std::memory_order_relaxed);
++  }
++
+   const std::vector<Input*>& Inputs() const { return m_inputs; }
+   const std::vector<Output*>& Outputs() const { return m_outputs; }
+ 
+@@ -177,6 +186,7 @@ protected:
+ 
+ private:
+   int m_id = 0;
++  std::atomic<bool> m_game_input_blocked = false;
+   std::vector<Input*> m_inputs;
+   std::vector<Output*> m_outputs;
+ };
+diff --git a/Source/Core/InputCommon/ControllerInterface/Wiimote/WiimoteController.cpp b/Source/Core/InputCommon/ControllerInterface/Wiimote/WiimoteController.cpp
+index 42924a7..e500058 100644
+--- a/Source/Core/InputCommon/ControllerInterface/Wiimote/WiimoteController.cpp
++++ b/Source/Core/InputCommon/ControllerInterface/Wiimote/WiimoteController.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "InputCommon/ControllerInterface/Wiimote/WiimoteController.h"
+ 
++#include <cstring>
+ #include <numbers>
+ 
+ #include "Common/BitUtils.h"
+@@ -142,6 +143,114 @@ void ReleaseDevices(std::optional<u32> count)
+       true);
+ }
+ 
++namespace
++{
++constexpr char REAL_WIIMOTE_SOURCE_NAME[] = "WiiRemote";
++constexpr char REAL_WIIMOTE_NAME[] = "Real Wii Remote";
++
++struct RealWiimoteState
++{
++  std::atomic<bool> connected = false;
++  std::atomic<bool> blocked = false;
++  std::atomic<u16> buttons = 0;
++};
++
++std::array<RealWiimoteState, MAX_WIIMOTES> s_real_wiimotes;
++
++class RealWiimoteDevice final : public Core::Device
++{
++public:
++  explicit RealWiimoteDevice(u32 slot) : m_slot(slot)
++  {
++    using EmuWiimote = WiimoteEmu::Wiimote;
++
++    static constexpr std::pair<u16, const char*> button_masks[] = {
++        {EmuWiimote::BUTTON_A, "A"},
++        {EmuWiimote::BUTTON_B, "B"},
++        {EmuWiimote::BUTTON_ONE, "1"},
++        {EmuWiimote::BUTTON_TWO, "2"},
++        {EmuWiimote::BUTTON_MINUS, "-"},
++        {EmuWiimote::BUTTON_PLUS, "+"},
++        {EmuWiimote::BUTTON_HOME, "HOME"},
++        {EmuWiimote::PAD_UP, DIRECTION_UP},
++        {EmuWiimote::PAD_DOWN, DIRECTION_DOWN},
++        {EmuWiimote::PAD_LEFT, DIRECTION_LEFT},
++        {EmuWiimote::PAD_RIGHT, DIRECTION_RIGHT},
++    };
++
++    for (const auto& [mask, name] : button_masks)
++      AddInput(new Button<u16>(&m_buttons, mask, name));
++  }
++
++  ~RealWiimoteDevice() override { s_real_wiimotes[m_slot].blocked = false; }
++
++  std::string GetName() const override { return REAL_WIIMOTE_NAME; }
++  std::string GetSource() const override { return REAL_WIIMOTE_SOURCE_NAME; }
++  int GetSortPriority() const override { return -5; }
++  std::optional<int> GetPreferredId() const override { return int(m_slot); }
++
++  Core::DeviceRemoval UpdateInput() override
++  {
++    auto& state = s_real_wiimotes[m_slot];
++    if (!state.connected)
++      return Core::DeviceRemoval::Remove;
++
++    m_buttons = state.buttons;
++    state.blocked = IsGameInputBlocked();
++    return Core::DeviceRemoval::Keep;
++  }
++
++private:
++  const u32 m_slot;
++  u16 m_buttons = 0;
++};
++
++// Every data report starts with the buttons, except for the one that only has extension data.
++bool HasButtonData(std::span<const u8> report)
++{
++  return report.size() >= 4 && report[1] >= u8(InputReportID::ReportCore) &&
++         report[1] != u8(InputReportID::ReportExt21);
++}
++}  // namespace
++
++void AddRealWiimoteDevice(u32 slot)
++{
++  s_real_wiimotes[slot].connected = true;
++
++  const Core::DeviceQualifier qualifier{REAL_WIIMOTE_SOURCE_NAME, int(slot), REAL_WIIMOTE_NAME};
++  if (!g_controller_interface.HasConnectedDevice(qualifier))
++    g_controller_interface.AddDevice(std::make_shared<RealWiimoteDevice>(slot));
++}
++
++void DisconnectRealWiimoteDevice(u32 slot)
++{
++  // The device removes itself on its next update.
++  s_real_wiimotes[slot].connected = false;
++  s_real_wiimotes[slot].buttons = 0;
++}
++
++void HandleRealWiimoteReport(u32 slot, std::span<const u8> report)
++{
++  if (!HasButtonData(report))
++    return;
++
++  ButtonData buttons;
++  std::memcpy(&buttons, &report[2], sizeof(buttons));
++  s_real_wiimotes[slot].buttons = buttons.hex & ButtonData::BUTTON_MASK;
++}
++
++void FilterRealWiimoteReport(u32 slot, std::span<u8> report)
++{
++  if (!s_real_wiimotes[slot].blocked || !HasButtonData(report))
++    return;
++
++  // The other bits are accelerometer data.
++  ButtonData buttons;
++  std::memcpy(&buttons, &report[2], sizeof(buttons));
++  buttons.hex &= u16(~ButtonData::BUTTON_MASK);
++  std::memcpy(&report[2], &buttons, sizeof(buttons));
++}
++
+ Device::Device(std::unique_ptr<WiimoteReal::Wiimote> wiimote) : m_wiimote(std::move(wiimote))
+ {
+   using EmuWiimote = WiimoteEmu::Wiimote;
+diff --git a/Source/Core/InputCommon/ControllerInterface/Wiimote/WiimoteController.h b/Source/Core/InputCommon/ControllerInterface/Wiimote/WiimoteController.h
+index c09a8da..fa2238b 100644
+--- a/Source/Core/InputCommon/ControllerInterface/Wiimote/WiimoteController.h
++++ b/Source/Core/InputCommon/ControllerInterface/Wiimote/WiimoteController.h
+@@ -7,6 +7,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <memory>
++#include <span>
+ #include <vector>
+ 
+ #include "Core/HW/WiimoteCommon/DataReport.h"
+@@ -25,6 +26,15 @@ using namespace WiimoteCommon;
+ void AddDevice(std::unique_ptr<WiimoteReal::Wiimote>);
+ void ReleaseDevices(std::optional<u32> count = std::nullopt);
+ 
++// Real Wii Remotes that a game uses directly are also added as devices that only have buttons,
++// so that they can be used for hotkeys.
++void AddRealWiimoteDevice(u32 slot);
++void DisconnectRealWiimoteDevice(u32 slot);
++// Takes an input report as it was received, including the HID "type" header byte.
++void HandleRealWiimoteReport(u32 slot, std::span<const u8> report);
++// Releases the buttons in the report while a hotkey is being used.
++void FilterRealWiimoteReport(u32 slot, std::span<u8> report);
++
+ class Device final : public Core::Device
+ {
+ public:
+diff --git a/Source/Core/InputCommon/InputConfig.cpp b/Source/Core/InputCommon/InputConfig.cpp
+index 34de19b..214aa7e 100644
+--- a/Source/Core/InputCommon/InputConfig.cpp
++++ b/Source/Core/InputCommon/InputConfig.cpp
+@@ -70,13 +70,13 @@ bool InputConfig::LoadConfig()
+   if (inifile.Load(File::GetUserPath(D_CONFIG_IDX) + m_ini_name + ".ini") &&
+       !inifile.GetSections().empty())
+   {
+-    int n = 0;
++    std::size_t n = 0;
+ 
+     for (auto& controller : m_controllers)
+     {
+       Common::IniFile::Section config;
+       // Load settings from ini
+-      if (useProfile[n])
++      if (n < std::size(useProfile) && useProfile[n])
+       {
+         std::string base;
+         SplitPath(profile[n], nullptr, &base, nullptr);
+-- 
+2.43.0
+
