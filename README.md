@@ -18,6 +18,35 @@ In *Graphics > Advanced*, turn on **Load Custom Textures** and **Load Material M
 
 In *Graphics > Enhancements*, under **Scene Effects**, turn on the effects that you want. At 100 %, **Surface Shine**, **Bloom**, **Vibrance** and **Vignette** use the same numbers as the settings that HenrikoMagnifico's packs come with for Ishiiruka, and **Sun Rays** come close to them. Those settings leave **Tone Mapping** off. If parts of a game are missing the effects, set *Apply* to *At the End of the Frame*. All of this can also be set for one game in its *Properties*.
 
+### Hotkeys
+
+**Hotkeys:** every controller has its own hotkeys, and they all work without switching. In *Options > Hotkey Settings*, select a controller under *Device* to see or change them, or use *Hotkeys for This Device* in the window of a controller. The hotkeys of a controller only work while you hold its **Hold to Enable** button, if one is set. The game ignores that controller in the meantime. *Default* gives a gamepad this layout, with Back (Select) as the button to hold:
+
+| Hold Back and press | |
+|---|---|
+| Start | Stop the game |
+| Y (top button) | Quick menu |
+| A (bottom button) | Pause |
+| X (left button) | Screenshot |
+| R trigger | Fast forward |
+| R / L shoulder button | Save / load the selected slot |
+| D-pad left / right | Select the previous / next slot |
+
+A Wii Remote uses − as the button to hold, then + to stop, HOME for the quick menu, A to pause, B to fast forward, 2 to save and 1 to load.
+### Quick menu
+
+*Open Quick Menu* in the hotkeys pauses the game and shows a menu over it: hold Back and press Y (the top button) on a gamepad, − and HOME on a Wii Remote, or press Ctrl+M on a keyboard. Hotkeys that were set up before this was added need it to be set once, or use *Default*. Move with the D-pad or stick, A selects and B goes back. The arrow keys, Enter and Escape work too. It uses the buttons that are set for the game's emulated controllers, so it can't be used with a Wii Remote that is set to *Real Wii Remote*.
+
+It saves and loads states, shows the screenshot of the selected slot, and changes graphics, sound and speed. Changes to graphics show when the game continues. It isn't available during NetPlay.
+
+### Save states
+
+Each game has 999 save state slots. Existing save states keep working. Every state saved to a slot gets a small screenshot, a `.png` file next to it in the `StateSaves` folder, which is shown when you select the slot with a hotkey. Increasing and decreasing the slot with hotkeys goes up to the first slot after the last used one (at least up to slot 10) and then starts over. *Emulation > Select State Slot > Select Other Slot* goes to any slot.
+
+*Emulation > Empty Save State Slots* shows how much space the save states of the selected or running game take up, and deletes them after asking. It's also in the menu that opens when you right-click a game. Saves made inside the game are not touched.
+
+### Settings file
+
 Options in `GFX.ini`, section `[Settings]`:
 
 - `HiresMaterialMapsSpecular`: strength of the highlights in percent (100)

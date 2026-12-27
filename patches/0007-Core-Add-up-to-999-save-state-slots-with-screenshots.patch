@@ -1,0 +1,1369 @@
+From 1e9b0b819743144b097aa11e0f704410125a636d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 20:59:40 +0000
+Subject: [PATCH] Core: Add up to 999 save state slots with screenshots
+
+A state that is saved to a slot gets a small screenshot next to it. It is
+shown when the slot is selected. The format of save states is unchanged.
+
+The increase and decrease hotkeys start over after the first slot that
+follows the last used one, so they don't go through hundreds of empty slots.
+
+"Empty Save State Slots" in the Emulation menu and in the game list shows
+how much space the save states of a game take up and deletes them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPpYEN23KfngkYhuonP
+---
+ Source/Android/jni/HotkeyScheduler.cpp      |  10 +-
+ Source/Core/Core/State.cpp                  | 249 +++++++++++++++++++-
+ Source/Core/Core/State.h                    |  41 +++-
+ Source/Core/DolphinQt/CMakeLists.txt        |   2 +
+ Source/Core/DolphinQt/GameList/GameList.cpp |  15 ++
+ Source/Core/DolphinQt/GameList/GameList.h   |   1 +
+ Source/Core/DolphinQt/HotkeyScheduler.cpp   |   2 +-
+ Source/Core/DolphinQt/MainWindow.cpp        |   6 +-
+ Source/Core/DolphinQt/MenuBar.cpp           | 129 +++++++---
+ Source/Core/DolphinQt/MenuBar.h             |  11 +-
+ Source/Core/DolphinQt/StateSlotUtils.cpp    |  69 ++++++
+ Source/Core/DolphinQt/StateSlotUtils.h      |  19 ++
+ Source/Core/VideoCommon/OnScreenDisplay.cpp |  49 +++-
+ Source/Core/VideoCommon/OnScreenDisplay.h   |   5 +
+ Source/Core/VideoCommon/Present.cpp         |  73 ++++++
+ Source/Core/VideoCommon/Present.h           |   6 +
+ Source/UnitTests/Core/CMakeLists.txt        |   1 +
+ Source/UnitTests/Core/StateSlotsTest.cpp    | 114 +++++++++
+ 18 files changed, 740 insertions(+), 62 deletions(-)
+ create mode 100644 Source/Core/DolphinQt/StateSlotUtils.cpp
+ create mode 100644 Source/Core/DolphinQt/StateSlotUtils.h
+ create mode 100644 Source/UnitTests/Core/StateSlotsTest.cpp
+
+diff --git a/Source/Android/jni/HotkeyScheduler.cpp b/Source/Android/jni/HotkeyScheduler.cpp
+index cec3f2d..13e8b6e 100644
+--- a/Source/Android/jni/HotkeyScheduler.cpp
++++ b/Source/Android/jni/HotkeyScheduler.cpp
+@@ -198,7 +198,7 @@ void HandleGraphicsHotkeys()
+ 
+ void HandleStateHotkeys(Core::System& system)
+ {
+-  for (u32 i = 0; i < State::NUM_STATES; ++i)
++  for (u32 i = 0; i < State::NUM_HOTKEY_STATES; ++i)
+   {
+     if (IsHotkey(HK_LOAD_STATE_SLOT_1 + i))
+       State::Load(system, i + 1);
+@@ -338,13 +338,13 @@ const std::vector<int>& GetSupportedHotkeys()
+                     HK_INCREMENT_SELECTED_STATE_SLOT, HK_DECREMENT_SELECTED_STATE_SLOT,
+                     HK_SAVE_FIRST_STATE, HK_UNDO_LOAD_STATE, HK_UNDO_SAVE_STATE});
+ 
+-    for (u32 i = 0; i < State::NUM_STATES; ++i)
++    for (u32 i = 0; i < State::NUM_HOTKEY_STATES; ++i)
+       hotkeys.push_back(HK_SAVE_STATE_SLOT_1 + i);
+-    for (u32 i = 0; i < State::NUM_STATES; ++i)
++    for (u32 i = 0; i < State::NUM_HOTKEY_STATES; ++i)
+       hotkeys.push_back(HK_LOAD_STATE_SLOT_1 + i);
+-    for (u32 i = 0; i < State::NUM_STATES; ++i)
++    for (u32 i = 0; i < State::NUM_HOTKEY_STATES; ++i)
+       hotkeys.push_back(HK_SELECT_STATE_SLOT_1 + i);
+-    for (u32 i = 0; i < State::NUM_STATES; ++i)
++    for (u32 i = 0; i < State::NUM_HOTKEY_STATES; ++i)
+       hotkeys.push_back(HK_LOAD_LAST_STATE_1 + i);
+ 
+     return hotkeys;
+diff --git a/Source/Core/Core/State.cpp b/Source/Core/Core/State.cpp
+index a58ce74..d79af07 100644
+--- a/Source/Core/Core/State.cpp
++++ b/Source/Core/Core/State.cpp
+@@ -4,11 +4,14 @@
+ #include "Core/State.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <filesystem>
+ #include <map>
+ #include <mutex>
++#include <optional>
+ #include <shared_mutex>
+ #include <string>
++#include <system_error>
+ #include <utility>
+ #include <vector>
+ 
+@@ -25,6 +28,7 @@
+ #include "Common/Contains.h"
+ #include "Common/FileUtil.h"
+ #include "Common/IOFile.h"
++#include "Common/Image.h"
+ #include "Common/LocaleUtil.h"
+ #include "Common/Logging/Log.h"
+ #include "Common/MsgHandler.h"
+@@ -50,8 +54,10 @@
+ 
+ #include "UICommon/UICommon.h"
+ 
++#include "VideoCommon/AsyncRequests.h"
+ #include "VideoCommon/FrameDumpFFMpeg.h"
+ #include "VideoCommon/OnScreenDisplay.h"
++#include "VideoCommon/Present.h"
+ #include "VideoCommon/VideoBackendBase.h"
+ 
+ namespace State
+@@ -78,7 +84,14 @@ static Common::UniqueBuffer<u8> s_undo_load_buffer;
+ // Used to estimate buffer size for the next save.
+ static u32 s_last_state_size = 0;
+ 
+-static u32 s_selected_slot = 1;
++static std::atomic<u32> s_selected_slot = 1;
++
++// The highest slot saved to since the game started. Its file might not have been written yet.
++static std::atomic<u32> s_highest_saved_slot = 0;
++
++// The picture shown when selecting a slot is a quarter as high as the screen, so this is sharp up
++// to 1440p.
++constexpr u32 SCREENSHOT_HEIGHT = 360;
+ 
+ // Shared locks are acquired for each state save task.
+ // Tasks generally transition from: Calling thread -> CPU thread -> Compress/Write thread.
+@@ -91,6 +104,8 @@ struct CompressAndDumpStateArgs
+ {
+   Common::UniqueBuffer<u8> buffer;
+   std::string filename;
++  std::optional<u32> slot;
++  std::optional<Screenshot> screenshot;
+   std::shared_lock<decltype(s_state_saves_in_progress)> task_lock;
+ };
+ 
+@@ -312,14 +327,134 @@ static std::string MakeStateFilename(u32 number)
+                      SConfig::GetInstance().GetGameID(), number);
+ }
+ 
++static std::string GetScreenshotFilename(const std::string& state_filename)
++{
++  return state_filename + ".png";
++}
++
++namespace
++{
++struct SlotFile
++{
++  u32 slot;
++  // False for the files that go with a state, i.e. its screenshot and its movie.
++  bool is_state;
++};
++}  // namespace
++
++static std::optional<SlotFile> ParseSlotFilename(std::string_view name, std::string_view game_id)
++{
++  if (game_id.empty() || !name.starts_with(game_id))
++    return std::nullopt;
++  name.remove_prefix(game_id.size());
++
++  if (!name.starts_with(".s"))
++    return std::nullopt;
++  name.remove_prefix(2);
++
++  const std::string_view number = name.substr(0, name.find('.'));
++  const std::string_view suffix = name.substr(number.size());
++  if (!suffix.empty() && suffix != ".png" && suffix != ".dtm")
++    return std::nullopt;
++
++  u32 slot = 0;
++  if (!TryParse(std::string(number), &slot, 10) || slot < 1 || slot > NUM_STATES ||
++      number != fmt::format("{:02d}", slot))
++  {
++    return std::nullopt;
++  }
++
++  return SlotFile{.slot = slot, .is_state = suffix.empty()};
++}
++
++// Calls the function with the directory entry and SlotFile of each file in the slots of a game.
++template <typename F>
++static void ForEachSlotFile(std::string_view game_id, F&& function)
++{
++  std::error_code error;
++  std::filesystem::directory_iterator it(StringToPath(File::GetUserPath(D_STATESAVES_IDX)), error);
++  for (; !error && it != std::filesystem::directory_iterator(); it.increment(error))
++  {
++    const auto file = ParseSlotFilename(PathToString(it->path().filename()), game_id);
++    if (file)
++      function(*it, *file);
++  }
++}
++
++std::vector<u32> GetUsedSlots()
++{
++  std::vector<u32> slots;
++  ForEachSlotFile(SConfig::GetInstance().GetGameID(), [&](const auto&, const SlotFile& file) {
++    if (file.is_state)
++      slots.push_back(file.slot);
++  });
++  std::ranges::sort(slots);
++  return slots;
++}
++
++DiskUsage GetDiskUsage(std::string_view game_id)
++{
++  std::lock_guard lk{s_state_saves_in_progress};
++
++  DiskUsage usage;
++  ForEachSlotFile(game_id, [&](const auto& entry, const SlotFile& file) {
++    std::error_code error;
++    const auto size = entry.file_size(error);
++    if (error)
++      return;
++    usage.size += size;
++    if (file.is_state)
++      ++usage.state_count;
++  });
++  return usage;
++}
++
++bool DeleteAllSlots(std::string_view game_id)
++{
++  std::lock_guard lk{s_state_saves_in_progress};
++
++  std::vector<std::filesystem::path> paths;
++  ForEachSlotFile(game_id,
++                  [&](const auto& entry, const SlotFile&) { paths.push_back(entry.path()); });
++
++  bool success = true;
++  for (const auto& path : paths)
++  {
++    std::error_code error;
++    std::filesystem::remove(path, error);
++    if (error)
++    {
++      ERROR_LOG_FMT(CORE, "Failed to delete {}: {}", PathToString(path), error.message());
++      success = false;
++    }
++  }
++
++  s_highest_saved_slot = 0;
++  return success;
++}
++
++// Returns the slot that the file belongs to, or nothing if it's a state saved elsewhere.
++static std::optional<u32> GetSlotOfStateFile(const std::string& filename)
++{
++  const std::filesystem::path path = StringToPath(filename);
++  const std::filesystem::path directory = StringToPath(File::GetUserPath(D_STATESAVES_IDX));
++  if (path.parent_path().lexically_normal() != (directory / "x").parent_path().lexically_normal())
++    return std::nullopt;
++
++  const auto file =
++      ParseSlotFilename(PathToString(path.filename()), SConfig::GetInstance().GetGameID());
++  if (!file || !file->is_state)
++    return std::nullopt;
++  return file->slot;
++}
++
+ static std::vector<SlotWithTimestamp> GetUsedSlotsWithTimestamp()
+ {
+   std::vector<SlotWithTimestamp> result;
+   StateHeader header;
+-  for (u32 i = 1; i <= NUM_STATES; ++i)
++  for (const u32 i : GetUsedSlots())
+   {
+-    std::string filename = MakeStateFilename(i);
+-    if (!File::Exists(filename) || !ReadHeader(filename, header))
++    if (!ReadHeader(MakeStateFilename(i), header))
+       continue;
+ 
+     result.emplace_back(SlotWithTimestamp{.slot = i, .timestamp = header.legacy_header.time});
+@@ -467,6 +602,24 @@ static void CompressAndDumpState(Core::System& system, const CompressAndDumpStat
+   }
+   else
+   {
++    // Never leave the screenshot of the previous state next to this one.
++    const std::string screenshot_filename = GetScreenshotFilename(filename);
++    if (save_args.screenshot)
++    {
++      const Screenshot& screenshot = *save_args.screenshot;
++      if (!Common::ConvertRGBAToRGBAndSavePNG(screenshot_filename, screenshot.data.data(),
++                                              screenshot.width, screenshot.height,
++                                              screenshot.width * sizeof(u32), 6))
++      {
++        ERROR_LOG_FMT(CORE, "Failed to save {}", screenshot_filename);
++        File::Delete(screenshot_filename, File::IfAbsentBehavior::NoConsoleWarning);
++      }
++    }
++    else if (save_args.slot)
++    {
++      File::Delete(screenshot_filename, File::IfAbsentBehavior::NoConsoleWarning);
++    }
++
+     const std::filesystem::path temp_path(StringToPath(filename));
+     Core::DisplayMessage(fmt::format("Saved State to {}", PathToString(temp_path.filename())),
+                          2000);
+@@ -480,6 +633,15 @@ static void SaveAsFromCore(Core::System& system, std::string filename)
+   const auto buffer_size_estimate = static_cast<std::size_t>(s_last_state_size) * 110 / 100;
+   Common::UniqueBuffer<u8> buffer{buffer_size_estimate};
+ 
++  // States that are saved to other files don't show up when selecting a slot.
++  const std::optional<u32> slot = GetSlotOfStateFile(filename);
++  std::optional<Screenshot> screenshot;
++  if (slot)
++  {
++    screenshot = AsyncRequests::GetInstance()->PushBlockingEvent(
++        [] { return g_presenter->CaptureLastFrame(SCREENSHOT_HEIGHT); });
++  }
++
+   if (const auto actual_size = SaveToBuffer(system, buffer))
+   {
+     // Adjust the oversized buffer down to the actual size.
+@@ -488,10 +650,15 @@ static void SaveAsFromCore(Core::System& system, std::string filename)
+     CompressAndDumpStateArgs dump_args{
+         .buffer = std::move(buffer),
+         .filename = std::move(filename),
++        .slot = slot,
++        .screenshot = std::move(screenshot),
+         .task_lock = GetStateSaveTaskLock(),
+     };
+     Core::DisplayMessage("Saving State...", 1000);
+     s_compress_and_dump_thread.EmplaceItem(std::move(dump_args));
++
++    if (slot && *slot > s_highest_saved_slot)
++      s_highest_saved_slot = *slot;
+   }
+   else
+   {
+@@ -611,10 +778,8 @@ static bool ReadHeader(const std::string& filename, StateHeader& header)
+   return ReadStateHeaderFromFile(header, f, get_version_header);
+ }
+ 
+-std::string GetInfoStringOfSlot(u32 slot, bool translate)
++static std::string ReadInfoStringOfSlot(u32 slot, bool translate)
+ {
+-  std::lock_guard lk{s_state_saves_in_progress};
+-
+   std::string filename = MakeStateFilename(slot);
+   if (!File::Exists(filename))
+     return translate ? Common::GetStringT("Empty") : "Empty";
+@@ -626,6 +791,39 @@ std::string GetInfoStringOfSlot(u32 slot, bool translate)
+   return SystemTimeAsDoubleToString(header.legacy_header.time);
+ }
+ 
++std::string GetInfoStringOfSlot(u32 slot, bool translate)
++{
++  std::lock_guard lk{s_state_saves_in_progress};
++  return ReadInfoStringOfSlot(slot, translate);
++}
++
++static std::shared_ptr<const Screenshot> ReadScreenshotOfSlot(u32 slot)
++{
++  File::IOFile file(GetScreenshotFilename(MakeStateFilename(slot)), "rb");
++  if (!file)
++    return nullptr;
++
++  Common::UniqueBuffer<u8> png(file.GetSize());
++  auto screenshot = std::make_shared<Screenshot>();
++  if (!file.ReadBytes(png.data(), png.size()) ||
++      !Common::LoadPNG(png, &screenshot->data, &screenshot->width, &screenshot->height))
++  {
++    return nullptr;
++  }
++  screenshot->row_length = screenshot->width;
++  return screenshot;
++}
++
++SlotPreview GetSlotPreview(u32 slot)
++{
++  SlotPreview preview;
++  preview.is_used = File::Exists(MakeStateFilename(slot));
++  preview.info = ReadInfoStringOfSlot(slot, false);
++  if (preview.is_used)
++    preview.screenshot = ReadScreenshotOfSlot(slot);
++  return preview;
++}
++
+ u64 GetUnixTimeOfSlot(u32 slot)
+ {
+   std::lock_guard lk{s_state_saves_in_progress};
+@@ -889,6 +1087,8 @@ void SetOnAfterLoadCallback(AfterLoadCallbackFunc callback)
+ 
+ void Init(Core::System& system)
+ {
++  s_highest_saved_slot = 0;
++
+   s_compress_and_dump_thread.Reset("Savestate Worker",
+                                    std::bind_front(&CompressAndDumpState, std::ref(system)));
+ 
+@@ -929,19 +1129,44 @@ void SelectSlot(u32 slot)
+ {
+   SetSelectedSlot(slot);
+ 
+-  Core::DisplayMessage(fmt::format("Selected slot {} - {}", s_selected_slot,
+-                                   GetInfoStringOfSlot(s_selected_slot, false)),
+-                       2500);
++  if (!Core::IsRunningOrStarting(Core::System::GetInstance()))
++    return;
++
++  slot = s_selected_slot;
++  SlotPreview preview;
++  {
++    std::lock_guard lk{s_state_saves_in_progress};
++    preview = GetSlotPreview(slot);
++  }
++
++  std::string message = fmt::format("Selected slot {} - {}", slot, preview.info);
++  if (preview.is_used && !preview.screenshot)
++    message += "\n(saved without a screenshot)";
++
++  // This replaces the previous message, so going through slots quickly only shows the last one.
++  OSD::AddTypedMessage(OSD::MessageType::StateSlot, std::move(message), 2500, OSD::Color::YELLOW,
++                       std::move(preview.screenshot));
++}
++
++// Returns the last slot that GetNextSlot() goes to before it starts over.
++static u32 GetLastReachableSlot()
++{
++  const std::vector<u32> used_slots = GetUsedSlots();
++  const u32 last_used_slot =
++      std::max(used_slots.empty() ? 0 : used_slots.back(), s_highest_saved_slot.load());
++  return std::clamp(last_used_slot + 1, NUM_HOTKEY_STATES, NUM_STATES);
+ }
+ 
+ u32 GetNextSlot()
+ {
+-  return s_selected_slot >= NUM_STATES ? 1 : s_selected_slot + 1;
++  const u32 slot = s_selected_slot;
++  return slot >= GetLastReachableSlot() ? 1 : slot + 1;
+ }
+ 
+ u32 GetPreviousSlot()
+ {
+-  return s_selected_slot <= 1 ? NUM_STATES : s_selected_slot - 1;
++  const u32 slot = s_selected_slot;
++  return slot <= 1 ? GetLastReachableSlot() : slot - 1;
+ }
+ 
+ void SaveSelected(Core::System& system)
+diff --git a/Source/Core/Core/State.h b/Source/Core/Core/State.h
+index e1bf338..af91b22 100644
+--- a/Source/Core/Core/State.h
++++ b/Source/Core/Core/State.h
+@@ -7,11 +7,16 @@
+ 
+ #include <cstddef>
+ #include <functional>
++#include <memory>
+ #include <string>
++#include <string_view>
+ #include <type_traits>
++#include <vector>
+ 
+ #include "Common/CommonTypes.h"
+ 
++#include "VideoCommon/Assets/CustomTextureData.h"
++
+ namespace Core
+ {
+ class System;
+@@ -20,7 +25,10 @@ class System;
+ namespace State
+ {
+ // number of states
+-static const u32 NUM_STATES = 10;
++static constexpr u32 NUM_STATES = 999;
++
++// number of states that have their own hotkeys
++static constexpr u32 NUM_HOTKEY_STATES = 10;
+ 
+ struct StateHeaderLegacy
+ {
+@@ -89,6 +97,34 @@ std::string GetInfoStringOfSlot(u32 slot, bool translate = true);
+ // Returns when the savestate in the given slot was created, or 0 if the slot is empty.
+ u64 GetUnixTimeOfSlot(u32 slot);
+ 
++using Screenshot = VideoCommon::CustomTextureData::ArraySlice::Level;
++
++struct SlotPreview
++{
++  bool is_used = false;
++  // When the state was saved, or that the slot is empty
++  std::string info;
++  // RGBA8. Null if the slot is empty or its state was saved without a screenshot.
++  std::shared_ptr<const Screenshot> screenshot;
++};
++
++// These two don't wait for saves that are still being written, unlike the functions above, so they
++// can be called on any thread, including the video thread.
++SlotPreview GetSlotPreview(u32 slot);
++// Returns the slots that have a savestate for the current game, in ascending order.
++std::vector<u32> GetUsedSlots();
++
++struct DiskUsage
++{
++  u32 state_count = 0;
++  u64 size = 0;
++};
++
++// Covers everything in the slots of a game, but not states saved to other files.
++DiskUsage GetDiskUsage(std::string_view game_id);
++// Returns false if some of the files couldn't be deleted.
++bool DeleteAllSlots(std::string_view game_id);
++
+ // These don't happen instantly - they get scheduled as events.
+ // ...But only if we're not in the main CPU thread.
+ //    If we're in the main CPU thread then they run immediately instead.
+@@ -98,8 +134,11 @@ void Load(Core::System& system, u32 slot);
+ u32 GetSelectedSlot();
+ void SetSelectedSlot(u32 slot);
+ 
++// Also shows the slot and its screenshot on screen.
+ void SelectSlot(u32 slot);
+ 
++// These wrap around after the slot that follows the last used one, so that hotkeys don't have to go
++// through hundreds of empty slots. They always include the slots that have their own hotkeys.
+ u32 GetNextSlot();
+ u32 GetPreviousSlot();
+ 
+diff --git a/Source/Core/DolphinQt/CMakeLists.txt b/Source/Core/DolphinQt/CMakeLists.txt
+index 437018e..51db3e8 100644
+--- a/Source/Core/DolphinQt/CMakeLists.txt
++++ b/Source/Core/DolphinQt/CMakeLists.txt
+@@ -409,6 +409,8 @@ add_executable(dolphin-emu
+   SkylanderPortal/SkylanderModifyDialog.h
+   SkylanderPortal/SkylanderPortalWindow.cpp
+   SkylanderPortal/SkylanderPortalWindow.h
++  StateSlotUtils.cpp
++  StateSlotUtils.h
+   TAS/GCTASInputWindow.cpp
+   TAS/GCTASInputWindow.h
+   TAS/GBATASInputWindow.cpp
+diff --git a/Source/Core/DolphinQt/GameList/GameList.cpp b/Source/Core/DolphinQt/GameList/GameList.cpp
+index 483a35b..6f40a57 100644
+--- a/Source/Core/DolphinQt/GameList/GameList.cpp
++++ b/Source/Core/DolphinQt/GameList/GameList.cpp
+@@ -68,6 +68,7 @@
+ #include "DolphinQt/QtUtils/QtUtils.h"
+ #include "DolphinQt/Resources.h"
+ #include "DolphinQt/Settings.h"
++#include "DolphinQt/StateSlotUtils.h"
+ #include "DolphinQt/WiiUpdate.h"
+ 
+ #include "UICommon/GameFile.h"
+@@ -513,6 +514,10 @@ void GameList::ShowContextMenu(const QPoint&)
+       menu->addSeparator();
+     }
+ 
++    QAction* const empty_state_slots = menu->addAction(QString{}, this, &GameList::EmptyStateSlots);
++    StateSlotUtils::UpdateEmptySlotsAction(empty_state_slots, game->GetGameID());
++    menu->addSeparator();
++
+     menu->addAction(tr("Open &Containing Folder"), this, &GameList::OpenContainingFolder);
+     menu->addAction(tr("Delete File..."), this, &GameList::DeleteFile);
+ #ifdef _WIN32
+@@ -743,6 +748,16 @@ void GameList::OpenWiiSaveFolder()
+   QDesktopServices::openUrl(url);
+ }
+ 
++void GameList::EmptyStateSlots()
++{
++  const auto game = GetSelectedGame();
++  if (!game)
++    return;
++
++  StateSlotUtils::EmptySlots(this, game->GetGameID(),
++                             QString::fromStdString(game->GetName(Core::TitleDatabase())));
++}
++
+ void GameList::OpenGCSaveFolder()
+ {
+   const auto game = GetSelectedGame();
+diff --git a/Source/Core/DolphinQt/GameList/GameList.h b/Source/Core/DolphinQt/GameList/GameList.h
+index 0c00811..3e4ae52 100644
+--- a/Source/Core/DolphinQt/GameList/GameList.h
++++ b/Source/Core/DolphinQt/GameList/GameList.h
+@@ -70,6 +70,7 @@ private:
+   void OpenProperties();
+   void OpenWiiSaveFolder();
+   void OpenGCSaveFolder();
++  void EmptyStateSlots();
+   void OpenWiki();
+   void StartWithRiivolution();
+   void SetDefaultISO();
+diff --git a/Source/Core/DolphinQt/HotkeyScheduler.cpp b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+index 478454e..9c2d21b 100644
+--- a/Source/Core/DolphinQt/HotkeyScheduler.cpp
++++ b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+@@ -638,7 +638,7 @@ void HotkeyScheduler::Run()
+     }
+ 
+     // Savestates
+-    for (u32 i = 0; i < State::NUM_STATES; i++)
++    for (u32 i = 0; i < State::NUM_HOTKEY_STATES; i++)
+     {
+       if (IsHotkey(HK_LOAD_STATE_SLOT_1 + i))
+         emit StateLoadSlot(i + 1);
+diff --git a/Source/Core/DolphinQt/MainWindow.cpp b/Source/Core/DolphinQt/MainWindow.cpp
+index 64a166e..c26bbcd 100644
+--- a/Source/Core/DolphinQt/MainWindow.cpp
++++ b/Source/Core/DolphinQt/MainWindow.cpp
+@@ -1509,7 +1509,8 @@ void MainWindow::StateLoad()
+                             QDir::currentPath() :
+                             QString::fromStdString(Config::Get(Config::MAIN_CURRENT_STATE_PATH));
+   QString path = DolphinFileDialog::getOpenFileName(
+-      this, tr("Select a File"), dialog_path, tr("All Save States (*.sav *.s??);; All Files (*)"));
++      this, tr("Select a File"), dialog_path,
++      tr("All Save States (*.sav *.s?? *.s???);; All Files (*)"));
+   Config::SetBase(Config::MAIN_CURRENT_STATE_PATH, QFileInfo(path).dir().path().toStdString());
+   if (!path.isEmpty())
+     State::LoadAs(m_system, path.toStdString());
+@@ -1521,7 +1522,8 @@ void MainWindow::StateSave()
+                             QDir::currentPath() :
+                             QString::fromStdString(Config::Get(Config::MAIN_CURRENT_STATE_PATH));
+   QString path = DolphinFileDialog::getSaveFileName(
+-      this, tr("Select a File"), dialog_path, tr("All Save States (*.sav *.s??);; All Files (*)"));
++      this, tr("Select a File"), dialog_path,
++      tr("All Save States (*.sav *.s?? *.s???);; All Files (*)"));
+   Config::SetBase(Config::MAIN_CURRENT_STATE_PATH, QFileInfo(path).dir().path().toStdString());
+   if (!path.isEmpty())
+     State::SaveAs(m_system, path.toStdString());
+diff --git a/Source/Core/DolphinQt/MenuBar.cpp b/Source/Core/DolphinQt/MenuBar.cpp
+index d5a996c..78d29bc 100644
+--- a/Source/Core/DolphinQt/MenuBar.cpp
++++ b/Source/Core/DolphinQt/MenuBar.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "DolphinQt/MenuBar.h"
+ 
++#include <algorithm>
+ #include <future>
+ 
+ #include <QAction>
+@@ -46,6 +47,7 @@
+ #include "Core/PowerPC/SignatureDB/SignatureDB.h"
+ #include "Core/State.h"
+ #include "Core/System.h"
++#include "Core/TitleDatabase.h"
+ #include "Core/WiiUtils.h"
+ 
+ #include "DiscIO/Enums.h"
+@@ -63,6 +65,7 @@
+ #endif
+ #include "DolphinQt/QtUtils/SignalBlocking.h"
+ #include "DolphinQt/Settings.h"
++#include "DolphinQt/StateSlotUtils.h"
+ #include "DolphinQt/Updater.h"
+ 
+ #include "UICommon/AutoUpdate.h"
+@@ -401,6 +404,9 @@ void MenuBar::AddEmulationMenu()
+   AddStateLoadMenu(emu_menu);
+   AddStateSaveMenu(emu_menu);
+   AddStateSlotMenu(emu_menu);
++  m_empty_state_slots_action =
++      emu_menu->addAction(tr("Empty Save State Slots"), this, &MenuBar::EmptyStateSlots);
++  connect(emu_menu, &QMenu::aboutToShow, this, &MenuBar::UpdateEmptyStateSlotsAction);
+ 
+   for (QMenu* menu : {m_state_load_menu, m_state_save_menu, m_state_slot_menu})
+     connect(menu, &QMenu::aboutToShow, this, &MenuBar::UpdateStateSlotMenu);
+@@ -413,13 +419,6 @@ void MenuBar::AddStateLoadMenu(QMenu* emu_menu)
+   m_state_load_menu->addAction(tr("Load State from Selected Slot"), this, &MenuBar::StateLoadSlot);
+   m_state_load_slots_menu = m_state_load_menu->addMenu(tr("Load State from Slot"));
+   m_state_load_menu->addAction(tr("Undo Load State"), this, &MenuBar::StateLoadUndo);
+-
+-  for (int i = 1; i <= 10; i++)
+-  {
+-    QAction* action = m_state_load_slots_menu->addAction(QString{});
+-
+-    connect(action, &QAction::triggered, this, [=, this] { emit StateLoadSlotAt(i); });
+-  }
+ }
+ 
+ void MenuBar::AddStateSaveMenu(QMenu* emu_menu)
+@@ -430,51 +429,108 @@ void MenuBar::AddStateSaveMenu(QMenu* emu_menu)
+   m_state_save_menu->addAction(tr("Save State to Oldest Slot"), this, &MenuBar::StateSaveOldest);
+   m_state_save_slots_menu = m_state_save_menu->addMenu(tr("Save State to Slot"));
+   m_state_save_menu->addAction(tr("Undo Save State"), this, &MenuBar::StateSaveUndo);
+-
+-  for (int i = 1; i <= 10; i++)
+-  {
+-    QAction* action = m_state_save_slots_menu->addAction(QString{});
+-
+-    connect(action, &QAction::triggered, this, [=, this] { emit StateSaveSlotAt(i); });
+-  }
+ }
+ 
+ void MenuBar::AddStateSlotMenu(QMenu* emu_menu)
+ {
+   m_state_slot_menu = emu_menu->addMenu(tr("Select State Slot"));
+-  m_state_slots = new QActionGroup(this);
++}
+ 
+-  for (int i = 1; i <= 10; i++)
++void MenuBar::UpdateStateSlotMenu()
++{
++  FillStateSlotMenu(m_state_load_slots_menu, tr("Load from Slot %1 - %2"),
++                    [this](int slot) { emit StateLoadSlotAt(slot); });
++  FillStateSlotMenu(m_state_save_slots_menu, tr("Save to Slot %1 - %2"),
++                    [this](int slot) { emit StateSaveSlotAt(slot); });
++  FillStateSlotMenu(m_state_slot_menu, tr("Select Slot %1 - %2"),
++                    [this](int slot) { emit SetStateSlot(slot); });
++
++  const int selected_slot = static_cast<int>(State::GetSelectedSlot());
++  for (QAction* action : m_state_slot_menu->findChildren<QAction*>())
+   {
+-    QAction* action = m_state_slot_menu->addAction(QString{});
++    if (action->data().toInt() == 0)
++      continue;
+     action->setCheckable(true);
+-    action->setActionGroup(m_state_slots);
+-    if (Settings::Instance().GetStateSlot() == i)
+-      action->setChecked(true);
+-
+-    connect(action, &QAction::triggered, this, [=, this] { emit SetStateSlot(i); });
+-    connect(this, &MenuBar::SetStateSlot, [action, i](const int slot) {
+-      if (slot == i)
+-        action->setChecked(true);
+-    });
++    action->setChecked(action->data().toInt() == selected_slot);
+   }
++
++  m_state_slot_menu->addSeparator();
++  m_state_slot_menu->addAction(tr("Select Other Slot..."), this, &MenuBar::SelectOtherStateSlot);
+ }
+ 
+-void MenuBar::UpdateStateSlotMenu()
++void MenuBar::FillStateSlotMenu(QMenu* menu, const QString& text,
++                                const std::function<void(int)>& on_triggered)
+ {
+-  QList<QAction*> actions_slot = m_state_slots->actions();
+-  QList<QAction*> actions_load = m_state_load_slots_menu->actions();
+-  QList<QAction*> actions_save = m_state_save_slots_menu->actions();
+-  for (int i = 0; i < actions_slot.length(); i++)
++  // The first slots are always listed. The others are in submenus, up to the first slot after the
++  // ones that are in use.
++  constexpr int SLOTS_PER_SUBMENU = 25;
++  constexpr int FIRST_SLOTS = State::NUM_HOTKEY_STATES;
++
++  menu->clear();
++  qDeleteAll(menu->findChildren<QMenu*>(QString{}, Qt::FindDirectChildrenOnly));
++
++  const std::vector<u32> used_slots = State::GetUsedSlots();
++  const int last_used_slot = used_slots.empty() ? 0 : static_cast<int>(used_slots.back());
++  const int last_slot =
++      std::clamp(std::max(last_used_slot + 1, static_cast<int>(State::GetSelectedSlot())),
++                 FIRST_SLOTS, static_cast<int>(State::NUM_STATES));
++
++  QMenu* current_menu = menu;
++  for (int slot = 1; slot <= last_slot; slot++)
+   {
+-    int slot = i + 1;
+-    QString info = QString::fromStdString(State::GetInfoStringOfSlot(slot));
+-    actions_load.at(i)->setText(tr("Load from Slot %1 - %2").arg(slot).arg(info));
+-    actions_save.at(i)->setText(tr("Save to Slot %1 - %2").arg(slot).arg(info));
+-    actions_slot.at(i)->setText(tr("Select Slot %1 - %2").arg(slot).arg(info));
++    if (slot > FIRST_SLOTS && (slot - FIRST_SLOTS - 1) % SLOTS_PER_SUBMENU == 0)
++    {
++      const int last_slot_in_submenu =
++          std::min(slot + SLOTS_PER_SUBMENU - 1, static_cast<int>(State::NUM_STATES));
++      current_menu = menu->addMenu(tr("Slots %1 to %2").arg(slot).arg(last_slot_in_submenu));
++    }
++
++    const QString info = QString::fromStdString(State::GetInfoStringOfSlot(slot));
++    QAction* const action = current_menu->addAction(text.arg(slot).arg(info));
++    action->setData(slot);
++    connect(action, &QAction::triggered, this, [on_triggered, slot] { on_triggered(slot); });
+   }
+ }
+ 
++void MenuBar::SelectOtherStateSlot()
++{
++  bool accepted = false;
++  const int slot = QInputDialog::getInt(
++      this, tr("Select State Slot"), tr("Slot (1 to %1):").arg(State::NUM_STATES),
++      static_cast<int>(State::GetSelectedSlot()), 1, State::NUM_STATES, 1, &accepted);
++  if (accepted)
++    emit SetStateSlot(slot);
++}
++
++std::pair<std::string, QString> MenuBar::GetGameForStateSlots() const
++{
++  if (!Core::IsUninitialized(Core::System::GetInstance()))
++  {
++    const SConfig& config = SConfig::GetInstance();
++    const std::string title = config.GetTitleName();
++    return {config.GetGameID(), QString::fromStdString(title.empty() ? config.GetGameID() : title)};
++  }
++
++  if (m_selected_game)
++  {
++    return {m_selected_game->GetGameID(),
++            QString::fromStdString(m_selected_game->GetName(Core::TitleDatabase()))};
++  }
++
++  return {};
++}
++
++void MenuBar::UpdateEmptyStateSlotsAction()
++{
++  StateSlotUtils::UpdateEmptySlotsAction(m_empty_state_slots_action, GetGameForStateSlots().first);
++}
++
++void MenuBar::EmptyStateSlots()
++{
++  const auto [game_id, game_name] = GetGameForStateSlots();
++  StateSlotUtils::EmptySlots(this, game_id, game_name);
++}
++
+ void MenuBar::AddViewMenu()
+ {
+   auto* const view_menu{new QtUtils::NonAutodismissibleMenu(tr("&View"), this)};
+@@ -1447,6 +1503,7 @@ void MenuBar::NANDExtractCertificates()
+ void MenuBar::OnSelectionChanged(const std::shared_ptr<const UICommon::GameFile>& game_file)
+ {
+   m_game_selected = !!game_file;
++  m_selected_game = game_file;
+ 
+   auto& system = Core::System::GetInstance();
+   const bool can_start_from_boot = m_game_selected && Core::IsUninitialized(system);
+diff --git a/Source/Core/DolphinQt/MenuBar.h b/Source/Core/DolphinQt/MenuBar.h
+index 1535924..bdfa9b5 100644
+--- a/Source/Core/DolphinQt/MenuBar.h
++++ b/Source/Core/DolphinQt/MenuBar.h
+@@ -4,8 +4,10 @@
+ #pragma once
+ 
+ #include <array>
++#include <functional>
+ #include <memory>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include <QMenuBar>
+@@ -162,6 +164,12 @@ private:
+   void AddSymbolsMenu();
+ 
+   void UpdateStateSlotMenu();
++  void FillStateSlotMenu(QMenu* menu, const QString& text,
++                         const std::function<void(int)>& on_triggered);
++  void SelectOtherStateSlot();
++  std::pair<std::string, QString> GetGameForStateSlots() const;
++  void UpdateEmptyStateSlotsAction();
++  void EmptyStateSlots();
+ 
+   void InstallWAD();
+   void ImportWiiSave();
+@@ -249,7 +257,7 @@ private:
+   QMenu* m_state_load_menu;
+   QMenu* m_state_save_menu;
+   QMenu* m_state_slot_menu;
+-  QActionGroup* m_state_slots;
++  QAction* m_empty_state_slots_action;
+   QMenu* m_state_load_slots_menu;
+   QMenu* m_state_save_slots_menu;
+ 
+@@ -313,6 +321,7 @@ private:
+   QAction* m_debugger_show_demangled_names;
+ 
+   bool m_game_selected = false;
++  std::shared_ptr<const UICommon::GameFile> m_selected_game;
+ 
+ #ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
+   Common::EventHook m_raintegration_event_hook;
+diff --git a/Source/Core/DolphinQt/StateSlotUtils.cpp b/Source/Core/DolphinQt/StateSlotUtils.cpp
+new file mode 100644
+index 0000000..35b4bea
+--- /dev/null
++++ b/Source/Core/DolphinQt/StateSlotUtils.cpp
+@@ -0,0 +1,69 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "DolphinQt/StateSlotUtils.h"
++
++#include <QAction>
++#include <QCoreApplication>
++#include <QPushButton>
++#include <QString>
++
++#include "Core/State.h"
++
++#include "DolphinQt/QtUtils/ModalMessageBox.h"
++
++#include "UICommon/UICommon.h"
++
++namespace StateSlotUtils
++{
++static QString tr(const char* text)
++{
++  return QCoreApplication::translate("StateSlotUtils", text);
++}
++
++static QString FormatSize(u64 size)
++{
++  return QString::fromStdString(UICommon::FormatSize(size, 1));
++}
++
++void UpdateEmptySlotsAction(QAction* action, const std::string& game_id)
++{
++  const State::DiskUsage usage = State::GetDiskUsage(game_id);
++  action->setEnabled(usage.size != 0);
++  action->setText(usage.size != 0 ?
++                      tr("Empty Save State Slots (%1)...").arg(FormatSize(usage.size)) :
++                      tr("Empty Save State Slots (None Used)"));
++}
++
++void EmptySlots(QWidget* parent, const std::string& game_id, const QString& game_name)
++{
++  const State::DiskUsage usage = State::GetDiskUsage(game_id);
++  if (usage.size == 0)
++    return;
++
++  ModalMessageBox confirm_dialog(parent);
++  confirm_dialog.setIcon(QMessageBox::Warning);
++  confirm_dialog.setWindowTitle(tr("Empty Save State Slots"));
++  confirm_dialog.setTextFormat(Qt::PlainText);
++  confirm_dialog.setText(tr("Delete all save states of %1?").arg(game_name));
++  confirm_dialog.setInformativeText(
++      tr("Save states: %1\nSpace used: %2\n\nThis cannot be undone! Progress that you saved inside "
++         "the game itself is kept.")
++          .arg(usage.state_count)
++          .arg(FormatSize(usage.size)));
++  QPushButton* const delete_button =
++      confirm_dialog.addButton(tr("Delete Save States"), QMessageBox::DestructiveRole);
++  confirm_dialog.setDefaultButton(confirm_dialog.addButton(QMessageBox::Cancel));
++  confirm_dialog.exec();
++
++  if (confirm_dialog.clickedButton() != delete_button)
++    return;
++
++  if (!State::DeleteAllSlots(game_id))
++  {
++    ModalMessageBox::critical(parent, tr("Error"),
++                              tr("Some of the save states could not be deleted. Check whether they "
++                                 "are still in use."));
++  }
++}
++}  // namespace StateSlotUtils
+diff --git a/Source/Core/DolphinQt/StateSlotUtils.h b/Source/Core/DolphinQt/StateSlotUtils.h
+new file mode 100644
+index 0000000..a782763
+--- /dev/null
++++ b/Source/Core/DolphinQt/StateSlotUtils.h
+@@ -0,0 +1,19 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <string>
++
++class QAction;
++class QString;
++class QWidget;
++
++namespace StateSlotUtils
++{
++// Shows how much space the save state slots of the game take up. Disabled if they are all empty.
++void UpdateEmptySlotsAction(QAction* action, const std::string& game_id);
++
++// Deletes everything in the save state slots of the game if the user confirms it.
++void EmptySlots(QWidget* parent, const std::string& game_id, const QString& game_name);
++}  // namespace StateSlotUtils
+diff --git a/Source/Core/VideoCommon/OnScreenDisplay.cpp b/Source/Core/VideoCommon/OnScreenDisplay.cpp
+index 8ab5463..34e3e18 100644
+--- a/Source/Core/VideoCommon/OnScreenDisplay.cpp
++++ b/Source/Core/VideoCommon/OnScreenDisplay.cpp
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <map>
++#include <memory>
+ #include <mutex>
+ #include <string>
+ 
+@@ -21,6 +22,7 @@
+ #include "VideoCommon/AbstractGfx.h"
+ #include "VideoCommon/AbstractTexture.h"
+ #include "VideoCommon/Assets/CustomTextureData.h"
++#include "VideoCommon/RenderState.h"
+ #include "VideoCommon/TextureConfig.h"
+ 
+ namespace OSD
+@@ -29,6 +31,7 @@ constexpr float LEFT_MARGIN = 10.0f;         // Pixels to the left of OSD messag
+ constexpr float TOP_MARGIN = 10.0f;          // Pixels above the first OSD message.
+ constexpr float WINDOW_PADDING = 4.0f;       // Pixels between subsequent OSD messages.
+ constexpr float MESSAGE_FADE_TIME = 1000.f;  // Ms to fade OSD messages at the end of their life.
++constexpr float PICTURE_HEIGHT = 0.25f;      // Height of pictures relative to the screen.
+ constexpr float MESSAGE_DROP_TIME = 5000.f;  // Ms to drop OSD messages that has yet to ever render.
+ 
+ static std::atomic<int> s_obscured_pixels_left = 0;
+@@ -51,6 +54,8 @@ struct Message
+   bool should_discard = false;
+   u32 color = 0;
+   const VideoCommon::CustomTextureData::ArraySlice::Level* icon;
++  // Keeps the icon alive if this message is its only owner. It's then drawn as a picture.
++  std::shared_ptr<const VideoCommon::CustomTextureData::ArraySlice::Level> picture;
+   std::unique_ptr<AbstractTexture> texture;
+ };
+ static std::multimap<MessageType, Message> s_messages;
+@@ -64,6 +69,26 @@ static ImVec4 ARGBToImVec4(const u32 argb)
+                 static_cast<float>((argb >> 24) & 0xFF) / 255.0f);
+ }
+ 
++static void DrawPicture(const AbstractTexture& texture)
++{
++  const float height = ImGui::GetIO().DisplaySize.y * PICTURE_HEIGHT;
++  const float width = height * texture.GetWidth() / texture.GetHeight();
++
++  // Everything else is drawn with point sampling, which looks bad on a resized picture.
++  ImDrawList* const draw_list = ImGui::GetWindowDrawList();
++  draw_list->AddCallback(
++      [](const ImDrawList*, const ImDrawCmd*) {
++        g_gfx->SetSamplerState(0, RenderState::GetLinearSamplerState());
++      },
++      nullptr);
++  ImGui::Image(texture, ImVec2(width, height));
++  draw_list->AddCallback(
++      [](const ImDrawList*, const ImDrawCmd*) {
++        g_gfx->SetSamplerState(0, RenderState::GetPointSamplerState());
++      },
++      nullptr);
++}
++
+ static float DrawMessage(int index, Message& msg, const ImVec2& position, int time_left)
+ {
+   // We have to provide a window name, and these shouldn't be duplicated.
+@@ -107,7 +132,7 @@ static float DrawMessage(int index, Message& msg, const ImVec2& position, int ti
+         }
+       }
+ 
+-      if (msg.texture)
++      if (msg.texture && !msg.picture)
+       {
+         ImGui::Image(*msg.texture.get(), ImVec2(static_cast<float>(msg.icon->width),
+                                                 static_cast<float>(msg.icon->height)));
+@@ -118,6 +143,8 @@ static float DrawMessage(int index, Message& msg, const ImVec2& position, int ti
+     // Use %s in case message contains %.
+     if (msg.text.size() > 0)
+       ImGui::TextColored(ARGBToImVec4(msg.color), "%s", msg.text.c_str());
++    if (msg.texture && msg.picture)
++      DrawPicture(*msg.texture);
+     window_height =
+         ImGui::GetWindowSize().y + (WINDOW_PADDING * ImGui::GetIO().DisplayFramebufferScale.y);
+   }
+@@ -130,8 +157,7 @@ static float DrawMessage(int index, Message& msg, const ImVec2& position, int ti
+   return window_height;
+ }
+ 
+-void AddTypedMessage(MessageType type, std::string message, u32 ms, u32 argb,
+-                     const VideoCommon::CustomTextureData::ArraySlice::Level* icon)
++static void AddTypedMessage(MessageType type, Message message)
+ {
+   std::lock_guard lock{s_messages_mutex};
+ 
+@@ -142,7 +168,22 @@ void AddTypedMessage(MessageType type, std::string message, u32 ms, u32 argb,
+   for (auto it = range.first; it != range.second; ++it)
+     it->second.should_discard = true;
+ 
+-  s_messages.emplace(type, Message(std::move(message), ms, argb, icon));
++  s_messages.emplace(type, std::move(message));
++}
++
++void AddTypedMessage(MessageType type, std::string message, u32 ms, u32 argb,
++                     const VideoCommon::CustomTextureData::ArraySlice::Level* icon)
++{
++  AddTypedMessage(type, Message(std::move(message), ms, argb, icon));
++}
++
++void AddTypedMessage(
++    MessageType type, std::string message, u32 ms, u32 argb,
++    std::shared_ptr<const VideoCommon::CustomTextureData::ArraySlice::Level> picture)
++{
++  Message typed_message(std::move(message), ms, argb, picture.get());
++  typed_message.picture = std::move(picture);
++  AddTypedMessage(type, std::move(typed_message));
+ }
+ 
+ void AddMessage(std::string message, u32 ms, u32 argb,
+diff --git a/Source/Core/VideoCommon/OnScreenDisplay.h b/Source/Core/VideoCommon/OnScreenDisplay.h
+index 2819de5..016ea11 100644
+--- a/Source/Core/VideoCommon/OnScreenDisplay.h
++++ b/Source/Core/VideoCommon/OnScreenDisplay.h
+@@ -18,6 +18,7 @@ enum class MessageType
+ {
+   NetPlayPing,
+   NetPlayBuffer,
++  StateSlot,
+ 
+   // This entry must be kept last so that persistent typed messages are
+   // displayed before other messages
+@@ -45,6 +46,10 @@ void AddMessage(std::string message, u32 ms = Duration::SHORT, u32 argb = Color:
+ void AddTypedMessage(MessageType type, std::string message, u32 ms = Duration::SHORT,
+                      u32 argb = Color::YELLOW,
+                      const VideoCommon::CustomTextureData::ArraySlice::Level* icon = nullptr);
++// Draws the picture below the text, a quarter as high as the screen.
++void AddTypedMessage(
++    MessageType type, std::string message, u32 ms, u32 argb,
++    std::shared_ptr<const VideoCommon::CustomTextureData::ArraySlice::Level> picture);
+ 
+ // Draw the current messages on the screen. Only call once per frame.
+ void DrawMessages();
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index 41d05f3..959fd34 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -14,7 +14,10 @@
+ #include "InputCommon/ControllerInterface/ControllerInterface.h"
+ 
+ #include "Present.h"
++#include "VideoCommon/AbstractFramebuffer.h"
+ #include "VideoCommon/AbstractGfx.h"
++#include "VideoCommon/AbstractStagingTexture.h"
++#include "VideoCommon/AbstractTexture.h"
+ #include "VideoCommon/FrameDumper.h"
+ #include "VideoCommon/FramebufferManager.h"
+ #include "VideoCommon/OnScreenUI.h"
+@@ -24,6 +27,10 @@
+ #include "VideoCommon/VideoEvents.h"
+ #include "VideoCommon/Widescreen.h"
+ 
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
+ std::unique_ptr<VideoCommon::Presenter> g_presenter;
+ 
+ namespace VideoCommon
+@@ -324,6 +331,72 @@ void Presenter::ProcessFrameDumping(u64 ticks) const
+   }
+ }
+ 
++std::optional<CustomTextureData::ArraySlice::Level>
++Presenter::CaptureLastFrame(u32 max_height) const
++{
++  if (!m_xfb_entry || !m_xfb_entry->texture || m_xfb_rect.GetWidth() <= 0 ||
++      m_xfb_rect.GetHeight() <= 0)
++  {
++    return std::nullopt;
++  }
++
++  const auto [frame_width, frame_height] =
++      ScaleToDisplayAspectRatio(m_xfb_rect.GetWidth(), m_xfb_rect.GetHeight(), false);
++  const float scale = std::min(max_height / frame_height, 1.0f);
++  const int width = std::max(static_cast<int>(std::lround(frame_width * scale)), 1);
++  const int height = std::max(static_cast<int>(std::lround(frame_height * scale)), 1);
++
++  // Linear filtering skips pixels when it scales down to less than half the size, so high internal
++  // resolutions take multiple steps.
++  std::vector<std::unique_ptr<AbstractTexture>> textures;
++  std::vector<std::unique_ptr<AbstractFramebuffer>> framebuffers;
++  const AbstractTexture* source = m_xfb_entry->texture.get();
++  MathUtil::Rectangle<int> source_rect = m_xfb_rect;
++  do
++  {
++    const int step_width = std::max((source_rect.GetWidth() + 1) / 2, width);
++    const int step_height = std::max((source_rect.GetHeight() + 1) / 2, height);
++
++    auto texture = g_gfx->CreateTexture(
++        TextureConfig(step_width, step_height, 1, 1, 1, AbstractTextureFormat::RGBA8,
++                      AbstractTextureFlag_RenderTarget, AbstractTextureType::Texture_2DArray),
++        "Frame capture texture");
++    if (!texture)
++      return std::nullopt;
++    auto framebuffer = g_gfx->CreateFramebuffer(texture.get(), nullptr);
++    if (!framebuffer)
++      return std::nullopt;
++
++    g_gfx->ScaleTexture(framebuffer.get(), framebuffer->GetRect(), source, source_rect);
++    source = texture.get();
++    source_rect = texture->GetRect();
++    framebuffers.push_back(std::move(framebuffer));
++    textures.push_back(std::move(texture));
++  } while (source_rect.GetWidth() != width || source_rect.GetHeight() != height);
++
++  const auto staging_texture = g_gfx->CreateStagingTexture(
++      StagingTextureType::Readback,
++      TextureConfig(width, height, 1, 1, 1, AbstractTextureFormat::RGBA8, 0,
++                    AbstractTextureType::Texture_2DArray));
++  if (!staging_texture)
++    return std::nullopt;
++
++  staging_texture->CopyFromTexture(source, 0, 0);
++  staging_texture->Flush();
++  if (!staging_texture->Map())
++    return std::nullopt;
++
++  CustomTextureData::ArraySlice::Level result;
++  result.width = width;
++  result.height = height;
++  result.row_length = width;
++  const u32 row_size = width * sizeof(u32);
++  result.data.reset(row_size * height);
++  staging_texture->ReadTexels(staging_texture->GetRect(), result.data.data(), row_size);
++  staging_texture->Unmap();
++  return result;
++}
++
+ void Presenter::SetBackbuffer(int backbuffer_width, int backbuffer_height)
+ {
+   const bool is_first = m_backbuffer_width == 0 && m_backbuffer_height == 0;
+diff --git a/Source/Core/VideoCommon/Present.h b/Source/Core/VideoCommon/Present.h
+index 91ba870..c481e1d 100644
+--- a/Source/Core/VideoCommon/Present.h
++++ b/Source/Core/VideoCommon/Present.h
+@@ -6,6 +6,7 @@
+ #include "Common/Flag.h"
+ #include "Common/MathUtil.h"
+ 
++#include "VideoCommon/Assets/CustomTextureData.h"
+ #include "VideoCommon/OnScreenUIKeyMap.h"
+ #include "VideoCommon/TextureCacheBase.h"
+ #include "VideoCommon/TextureConfig.h"
+@@ -14,6 +15,7 @@
+ #include <array>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <tuple>
+ 
+ class AbstractTexture;
+@@ -107,6 +109,10 @@ public:
+ 
+   void DoState(PointerWrap& p);
+ 
++  // Returns the game's last frame as RGBA8, without anything that Dolphin draws on top of it.
++  // It's scaled down if it's higher than max_height. Must be called on the video thread.
++  std::optional<CustomTextureData::ArraySlice::Level> CaptureLastFrame(u32 max_height) const;
++
+   const MathUtil::Rectangle<int>& GetTargetRectangle() const { return m_target_rectangle; }
+ 
+ private:
+diff --git a/Source/UnitTests/Core/CMakeLists.txt b/Source/UnitTests/Core/CMakeLists.txt
+index f97e42c..652f499 100644
+--- a/Source/UnitTests/Core/CMakeLists.txt
++++ b/Source/UnitTests/Core/CMakeLists.txt
+@@ -3,6 +3,7 @@ add_dolphin_test(PageFaultTest PageFaultTest.cpp)
+ add_dolphin_test(CoreTimingTest CoreTimingTest.cpp)
+ add_dolphin_test(NetPlayTest NetPlayTest.cpp)
+ add_dolphin_test(PatchAllowlistTest PatchAllowlistTest.cpp)
++add_dolphin_test(StateSlotsTest StateSlotsTest.cpp)
+ 
+ add_dolphin_test(DSPAcceleratorTest DSP/DSPAcceleratorTest.cpp)
+ add_dolphin_test(DSPAssemblyTest
+diff --git a/Source/UnitTests/Core/StateSlotsTest.cpp b/Source/UnitTests/Core/StateSlotsTest.cpp
+new file mode 100644
+index 0000000..b0ce285
+--- /dev/null
++++ b/Source/UnitTests/Core/StateSlotsTest.cpp
+@@ -0,0 +1,114 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <string>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++#include "Common/CommonTypes.h"
++#include "Common/Config/Config.h"
++#include "Common/FileUtil.h"
++
++#include "Core/ConfigManager.h"
++#include "Core/State.h"
++
++#include "UICommon/UICommon.h"
++
++class StateSlotsTest : public testing::Test
++{
++protected:
++  StateSlotsTest() : m_profile_path{File::CreateTempDir()}
++  {
++    UICommon::SetUserDirectory(m_profile_path);
++    Config::Init();
++    SConfig::Init();
++    m_game_id = SConfig::GetInstance().GetGameID();
++    m_directory = File::GetUserPath(D_STATESAVES_IDX);
++    File::CreateFullPath(m_directory);
++    State::SetSelectedSlot(1);
++  }
++
++  ~StateSlotsTest() override
++  {
++    SConfig::Shutdown();
++    Config::Shutdown();
++    File::DeleteDirRecursively(m_profile_path);
++  }
++
++  void CreateFile(const std::string& name) { File::WriteStringToFile(m_directory + name, "12345"); }
++
++  std::string m_profile_path;
++  std::string m_directory;
++  std::string m_game_id;
++};
++
++TEST_F(StateSlotsTest, FindsOnlySlotsOfTheGame)
++{
++  EXPECT_TRUE(State::GetUsedSlots().empty());
++
++  for (const char* suffix : {".s999", ".s01", ".s10", ".s100"})
++    CreateFile(m_game_id + suffix);
++  const std::vector<u32> expected{1, 10, 100, 999};
++  EXPECT_EQ(State::GetUsedSlots(), expected);
++
++  for (const char* suffix : {".s00", ".s2", ".s002", ".s1000", ".s", ".s-1", ".s+1", ".s 3",
++                             ".s03.bak", ".s03123.tmp", ".s04.png", ".s05.dtm", ".sav"})
++  {
++    CreateFile(m_game_id + suffix);
++  }
++  CreateFile("A" + m_game_id + ".s06");
++  CreateFile(m_game_id + "A.s07");
++  CreateFile("lastState.sav");
++  EXPECT_EQ(State::GetUsedSlots(), expected);
++}
++
++TEST_F(StateSlotsTest, CyclesThroughUsedSlots)
++{
++  // The slots that have hotkeys are always included.
++  EXPECT_EQ(State::GetPreviousSlot(), 10u);
++  State::SetSelectedSlot(10);
++  EXPECT_EQ(State::GetNextSlot(), 1u);
++
++  // The slot after the last used one is where the next state can go.
++  CreateFile(m_game_id + ".s25");
++  EXPECT_EQ(State::GetNextSlot(), 11u);
++  State::SetSelectedSlot(25);
++  EXPECT_EQ(State::GetNextSlot(), 26u);
++  State::SetSelectedSlot(26);
++  EXPECT_EQ(State::GetNextSlot(), 1u);
++  EXPECT_EQ(State::GetPreviousSlot(), 25u);
++
++  CreateFile(m_game_id + ".s999");
++  State::SetSelectedSlot(999);
++  EXPECT_EQ(State::GetNextSlot(), 1u);
++  State::SetSelectedSlot(1);
++  EXPECT_EQ(State::GetPreviousSlot(), 999u);
++
++  State::SetSelectedSlot(1000);
++  EXPECT_EQ(State::GetSelectedSlot(), 999u);
++}
++
++TEST_F(StateSlotsTest, DeletesOnlySlotsOfTheGame)
++{
++  for (const char* suffix : {".s01", ".s01.png", ".s01.dtm", ".s120", ".s120.png"})
++    CreateFile(m_game_id + suffix);
++
++  const std::vector<std::string> other_files{"lastState.sav", "OTHER1.s01", "OTHER1.s01.png",
++                                             m_game_id + "A.s01", m_game_id + ".s01.bak"};
++  for (const std::string& name : other_files)
++    CreateFile(name);
++
++  const State::DiskUsage usage = State::GetDiskUsage(m_game_id);
++  EXPECT_EQ(usage.state_count, 2u);
++  EXPECT_EQ(usage.size, 25u);
++
++  EXPECT_TRUE(State::DeleteAllSlots(""));
++  EXPECT_EQ(State::GetDiskUsage(m_game_id).size, 25u);
++
++  EXPECT_TRUE(State::DeleteAllSlots(m_game_id));
++  EXPECT_EQ(State::GetDiskUsage(m_game_id).size, 0u);
++  EXPECT_FALSE(File::Exists(m_directory + m_game_id + ".s01.png"));
++  for (const std::string& name : other_files)
++    EXPECT_TRUE(File::Exists(m_directory + name)) << name;
++}
+-- 
+2.43.0
+
