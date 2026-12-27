@@ -1,0 +1,231 @@
+From 9025464858d9c433cb8038661516896851330427 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 19:14:19 +0000
+Subject: [PATCH] VideoCommon: Fix flickering highlights and early scene
+ effects
+
+Surfaces without normals got highlights based on the normal of an earlier
+draw. Scene effects were applied before the rest of the scene in games
+that draw a 2D layer in the middle of it, such as Wind Waker.
+---
+ Source/Core/VideoCommon/MaterialMaps.cpp      |  6 ++-
+ .../Core/VideoCommon/PixelShaderManager.cpp   | 17 +++++---
+ Source/Core/VideoCommon/PixelShaderManager.h  |  2 +-
+ Source/Core/VideoCommon/SceneEffects.cpp      | 42 +++++++++++++++----
+ Source/Core/VideoCommon/SceneEffects.h        |  7 +++-
+ Source/Core/VideoCommon/TextureCacheBase.cpp  |  6 ++-
+ 6 files changed, 62 insertions(+), 18 deletions(-)
+
+diff --git a/Source/Core/VideoCommon/MaterialMaps.cpp b/Source/Core/VideoCommon/MaterialMaps.cpp
+index 539ae0e3b0..60dc561364 100644
+--- a/Source/Core/VideoCommon/MaterialMaps.cpp
++++ b/Source/Core/VideoCommon/MaterialMaps.cpp
+@@ -303,11 +303,12 @@ void WriteSampling(ShaderCode& out)
+ 
+ void WriteShading(ShaderCode& out, const pixel_shader_uid_data& uid_data)
+ {
+-  // Surfaces that the game doesn't light, such as 2D elements, don't get any shine
++  // Surfaces that no light reaches, such as 2D elements, don't get any shine
+   bool is_lit = false;
+   for (u32 channel = 0; channel < uid_data.numColorChans; ++channel)
+   {
+     is_lit |= (uid_data.lighting.enablelighting & (1 << channel)) != 0 &&
++              ((uid_data.lighting.light_mask >> (8 * channel)) & 0xff) != 0 &&
+               static_cast<DiffuseFunc>((uid_data.lighting.diffusefunc >> (2 * channel)) & 0x3) !=
+                   DiffuseFunc::None;
+   }
+@@ -327,7 +328,8 @@ void WriteShading(ShaderCode& out, const pixel_shader_uid_data& uid_data)
+ 			// Without a material map, bright surfaces are assumed to be more polished than dark ones
+ 			float polish = has_material ? material.polish :
+ 			                              dot(surface, float3(0.2126, 0.7152, 0.0722)) * (0.14 / 255.0);
+-			float rim = pow(1.0 - clamp(dot(view, frag_input.normal), 0.0, 1.0), 2.576);
++			// Both sides of leaves, cloth and so on have the same normal
++			float rim = pow(1.0 - clamp(abs(dot(view, frag_input.normal)), 0.0, 1.0), 2.576);
+ 			float strength = lerp(polish, sqrt(polish), rim);
+ 			float amount = has_material ? material_specular : surface_shine;
+ 			material_light += strength * amount * dolphin_material_highlights(
+diff --git a/Source/Core/VideoCommon/PixelShaderManager.cpp b/Source/Core/VideoCommon/PixelShaderManager.cpp
+index 6910ab91d1..586a5660c1 100644
+--- a/Source/Core/VideoCommon/PixelShaderManager.cpp
++++ b/Source/Core/VideoCommon/PixelShaderManager.cpp
+@@ -275,13 +275,20 @@ void PixelShaderManager::SetTexDims(int texmapid, u32 width, u32 height)
+   constants.texdims[texmapid][1] = height;
+ }
+ 
+-void PixelShaderManager::SetMaterialMaps(const MaterialMaps::Bindings& material_maps,
+-                                         const MaterialMaps::Bindings& emissive_maps)
+-{
++void PixelShaderManager::SetMaterialMaps(const MaterialMaps::Bindings& bound_material_maps,
++                                         const MaterialMaps::Bindings& emissive_maps,
++                                         bool has_normals)
++{
++  // Vertices without a normal use the last one of an earlier draw. That is what the console does,
++  // and games only draw things like that when it doesn't matter, but here it would lead to
++  // highlights that appear and disappear depending on what else is on the screen.
++  const MaterialMaps::Bindings material_maps =
++      has_normals ? bound_material_maps : MaterialMaps::Bindings{};
+   const float specular = g_ActiveConfig.iHiresMaterialMapsSpecular / 100.0f;
+   const float y_sign = g_ActiveConfig.bHiresMaterialMapsFlipY ? -1.0f : 1.0f;
+-  const float shine =
+-      g_ActiveConfig.UseSurfaceShine() ? g_ActiveConfig.iSurfaceShineStrength / 100.0f : 0.0f;
++  const float shine = has_normals && g_ActiveConfig.UseSurfaceShine() ?
++                          g_ActiveConfig.iSurfaceShineStrength / 100.0f :
++                          0.0f;
+   if (constants.material_maps == material_maps && constants.emissive_maps == emissive_maps &&
+       constants.material_specular == specular && constants.material_y_sign == y_sign &&
+       constants.surface_shine == shine)
+diff --git a/Source/Core/VideoCommon/PixelShaderManager.h b/Source/Core/VideoCommon/PixelShaderManager.h
+index 633b167835..e7b3e6d977 100644
+--- a/Source/Core/VideoCommon/PixelShaderManager.h
++++ b/Source/Core/VideoCommon/PixelShaderManager.h
+@@ -35,7 +35,7 @@ public:
+   void SetTexDims(int texmapid, u32 width, u32 height);
+   void SetSamplerState(int texmapid, u32 tm0, u32 tm1);
+   void SetMaterialMaps(const MaterialMaps::Bindings& material_maps,
+-                       const MaterialMaps::Bindings& emissive_maps);
++                       const MaterialMaps::Bindings& emissive_maps, bool has_normals);
+   void SetZTextureBias();
+   void SetViewportChanged();
+   void SetEfbScaleChanged(float scalex, float scaley);
+diff --git a/Source/Core/VideoCommon/SceneEffects.cpp b/Source/Core/VideoCommon/SceneEffects.cpp
+index 4d69960eb1..bc792136b6 100644
+--- a/Source/Core/VideoCommon/SceneEffects.cpp
++++ b/Source/Core/VideoCommon/SceneEffects.cpp
+@@ -347,23 +347,43 @@ SceneEffects::~SceneEffects() = default;
+ 
+ void SceneEffects::OnDraw()
+ {
+-  if (!g_ActiveConfig.UseSceneEffects() || m_applied || !CoversMostOfScreen(xfmem.viewport))
++  if (!g_ActiveConfig.UseSceneEffects() || !bpmem.blendmode.color_update ||
++      !CoversMostOfScreen(xfmem.viewport))
++  {
+     return;
++  }
+ 
+   if (xfmem.projection.type == ProjectionType::Perspective)
+   {
+     // The sky often has its own projection and doesn't write to the depth buffer
+-    if (bpmem.zmode.test_enable && bpmem.zmode.update_enable && bpmem.blendmode.color_update)
++    if (!bpmem.zmode.test_enable || !bpmem.zmode.update_enable)
++      return;
++
++    // After a 2D layer, only the same point of view means that the scene continues. Items in menus
++    // are also drawn in 3D.
++    const Viewport& viewport = xfmem.viewport;
++    if (m_has_scene && m_in_overlay &&
++        (m_projection != xfmem.projection.rawProjection || m_viewport.wd != viewport.wd ||
++         m_viewport.ht != viewport.ht || m_viewport.xOrig != viewport.xOrig ||
++         m_viewport.yOrig != viewport.yOrig))
+     {
+-      m_has_scene = true;
+-      m_projection = xfmem.projection.rawProjection;
+-      m_viewport = xfmem.viewport;
++      return;
+     }
++
++    m_has_scene = true;
++    m_in_overlay = false;
++    m_projection = xfmem.projection.rawProjection;
++    m_viewport = viewport;
+   }
+-  else if (m_has_scene && bpmem.blendmode.color_update &&
+-           g_ActiveConfig.iSceneEffectsTrigger == static_cast<int>(Trigger::BeforeOverlay))
++  else if (m_has_scene && !m_in_overlay)
+   {
+-    Apply();
++    m_in_overlay = true;
++    ++m_overlay_count;
++    if (!m_applied && m_overlay_count == m_expected_overlay &&
++        g_ActiveConfig.iSceneEffectsTrigger == static_cast<int>(Trigger::BeforeOverlay))
++    {
++      Apply();
++    }
+   }
+ }
+ 
+@@ -373,13 +393,19 @@ void SceneEffects::OnEFBCopy(bool copy_to_xfb, bool clear)
+   {
+     if (m_has_scene && !m_applied && g_ActiveConfig.UseSceneEffects())
+       Apply();
++    // If the scene is the last thing in the frame, this is a layer that doesn't exist
++    if (m_has_scene)
++      m_expected_overlay = m_in_overlay ? m_overlay_count : m_overlay_count + 1;
+     m_applied = false;
+     m_has_scene = false;
++    m_in_overlay = false;
++    m_overlay_count = 0;
+   }
+   else if (clear)
+   {
+     // What was drawn until now was only for a texture
+     m_has_scene = false;
++    m_in_overlay = false;
+   }
+ }
+ 
+diff --git a/Source/Core/VideoCommon/SceneEffects.h b/Source/Core/VideoCommon/SceneEffects.h
+index 207ece2477..41db047afb 100644
+--- a/Source/Core/VideoCommon/SceneEffects.h
++++ b/Source/Core/VideoCommon/SceneEffects.h
+@@ -27,7 +27,7 @@ class SceneEffects
+ public:
+   enum class Trigger : int
+   {
+-    // At the first orthographic draw that covers most of the screen after the 3D scene
++    // At the orthographic draw that covers most of the screen and comes after the 3D scene
+     BeforeOverlay = 0,
+     // When the finished picture is copied to the XFB, which includes 2D elements
+     EndOfFrame = 1,
+@@ -96,6 +96,11 @@ private:
+   // State of the 3D scene in the current frame
+   bool m_has_scene = false;
+   bool m_applied = false;
++  // Some games draw 2D layers in the middle of the scene, for example Wind Waker between the
++  // landscape and everything else. The previous frame tells which layer is the one after the scene.
++  bool m_in_overlay = false;
++  u32 m_overlay_count = 0;
++  u32 m_expected_overlay = 1;
+   Projection::Raw m_projection{};
+   Viewport m_viewport{};
+ 
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.cpp b/Source/Core/VideoCommon/TextureCacheBase.cpp
+index 69eca55343..4a17691e22 100644
+--- a/Source/Core/VideoCommon/TextureCacheBase.cpp
++++ b/Source/Core/VideoCommon/TextureCacheBase.cpp
+@@ -43,6 +43,7 @@
+ #include "VideoCommon/GraphicsModSystem/Runtime/GraphicsModActionData.h"
+ #include "VideoCommon/GraphicsModSystem/Runtime/GraphicsModManager.h"
+ #include "VideoCommon/MaterialMaps.h"
++#include "VideoCommon/NativeVertexFormat.h"
+ #include "VideoCommon/OpcodeDecoding.h"
+ #include "VideoCommon/PixelShaderManager.h"
+ #include "VideoCommon/Present.h"
+@@ -53,6 +54,7 @@
+ #include "VideoCommon/TextureConversionShader.h"
+ #include "VideoCommon/TextureConverterShaderGen.h"
+ #include "VideoCommon/TextureDecoder.h"
++#include "VideoCommon/VertexLoaderManager.h"
+ #include "VideoCommon/VertexManagerBase.h"
+ #include "VideoCommon/VideoCommon.h"
+ #include "VideoCommon/VideoConfig.h"
+@@ -1197,6 +1199,8 @@ void TextureCacheBase::BindTextures(BitSet32 used_textures,
+ {
+   auto& system = Core::System::GetInstance();
+   auto& pixel_shader_manager = system.GetPixelShaderManager();
++  const bool has_normals =
++      VertexLoaderManager::GetCurrentVertexFormat()->GetVertexDeclaration().normals[0].enable;
+   MaterialMaps::Bindings material_maps;
+   MaterialMaps::Bindings emissive_maps;
+   for (u32 i = 0; i < m_bound_textures.size(); i++)
+@@ -1215,7 +1219,7 @@ void TextureCacheBase::BindTextures(BitSet32 used_textures,
+     }
+   }
+ 
+-  pixel_shader_manager.SetMaterialMaps(material_maps, emissive_maps);
++  pixel_shader_manager.SetMaterialMaps(material_maps, emissive_maps, has_normals);
+ 
+   TMEM::FinalizeBinds(used_textures);
+ }
+-- 
+2.43.0
+
