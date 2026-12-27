@@ -1,0 +1,1303 @@
+From c1c1175274abdf8adc06a4cf702d08e4b1cc6637 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 20:47:38 +0000
+Subject: [PATCH] Add a quick menu in games
+
+---
+ Source/Core/Core/HW/VideoInterface.cpp    |   5 +
+ Source/Core/Core/HotkeyManager.cpp        |   2 +
+ Source/Core/Core/HotkeyManager.h          |   1 +
+ Source/Core/Core/State.cpp                |   5 +
+ Source/Core/Core/State.h                  |   2 +
+ Source/Core/DolphinQt/HotkeyScheduler.cpp | 159 +++++
+ Source/Core/DolphinQt/HotkeyScheduler.h   |   9 +
+ Source/Core/DolphinQt/MainWindow.cpp      |   8 +-
+ Source/Core/DolphinQt/MainWindow.h        |   1 +
+ Source/Core/DolphinQt/RenderWidget.cpp    |  46 ++
+ Source/Core/DolphinQt/RenderWidget.h      |   1 +
+ Source/Core/VideoCommon/CMakeLists.txt    |   2 +
+ Source/Core/VideoCommon/OnScreenUI.cpp    |   2 +
+ Source/Core/VideoCommon/QuickMenu.cpp     | 725 ++++++++++++++++++++++
+ Source/Core/VideoCommon/QuickMenu.h       |  68 ++
+ 15 files changed, 1035 insertions(+), 1 deletion(-)
+ create mode 100644 Source/Core/VideoCommon/QuickMenu.cpp
+ create mode 100644 Source/Core/VideoCommon/QuickMenu.h
+
+diff --git a/Source/Core/Core/HW/VideoInterface.cpp b/Source/Core/Core/HW/VideoInterface.cpp
+index 42e0f35..dff0599 100644
+--- a/Source/Core/Core/HW/VideoInterface.cpp
++++ b/Source/Core/Core/HW/VideoInterface.cpp
+@@ -33,6 +33,9 @@
+ 
+ #include "DiscIO/Enums.h"
+ 
++#include "InputCommon/ControlReference/ControlReference.h"
++
++#include "VideoCommon/QuickMenu.h"
+ #include "VideoCommon/VideoBackendBase.h"
+ #include "VideoCommon/VideoConfig.h"
+ #include "VideoCommon/VideoEvents.h"
+@@ -954,6 +957,8 @@ void VideoInterfaceManager::Update(u64 ticks)
+ 
+     Core::UpdateInputGate(!Config::Get(Config::MAIN_INPUT_BACKGROUND_INPUT),
+                           Config::Get(Config::MAIN_LOCK_CURSOR));
++    if (QuickMenu::IsGameInputBlocked())
++      ControlReference::SetInputGate(false);
+     auto& si = m_system.GetSerialInterface();
+     si.UpdateDevices();
+     m_half_line_of_next_si_poll += 2 * si.GetPollXLines();
+diff --git a/Source/Core/Core/HotkeyManager.cpp b/Source/Core/Core/HotkeyManager.cpp
+index cb65e24..ff9272c 100644
+--- a/Source/Core/Core/HotkeyManager.cpp
++++ b/Source/Core/Core/HotkeyManager.cpp
+@@ -36,6 +36,7 @@ constexpr std::array<const char*, NUM_HOTKEYS> s_hotkey_labels{{
+     _trans("Exit"),
+     _trans("Unlock Cursor"),
+     _trans("Center Mouse"),
++    _trans("Open Quick Menu"),
+     _trans("Activate NetPlay Chat"),
+     _trans("Control NetPlay Golf Mode"),
+ #ifdef USE_RETRO_ACHIEVEMENTS
+@@ -423,6 +424,7 @@ void HotkeyManager::LoadDefaults(const ControllerInterface& ciface)
+ #ifdef USE_RETRO_ACHIEVEMENTS
+   set_key_expression(HK_OPEN_ACHIEVEMENTS, hotkey_string({"Alt", "A"}));
+ #endif  // USE_RETRO_ACHIEVEMENTS
++  set_key_expression(HK_QUICK_MENU, hotkey_string({"Ctrl", "M"}));
+   set_key_expression(HK_STEP, "F11");
+   set_key_expression(HK_STEP_OVER, hotkey_string({"Shift", "F10"}));
+   set_key_expression(HK_STEP_OUT, hotkey_string({"Shift", "F11"}));
+diff --git a/Source/Core/Core/HotkeyManager.h b/Source/Core/Core/HotkeyManager.h
+index 34bfe38..ecde050 100644
+--- a/Source/Core/Core/HotkeyManager.h
++++ b/Source/Core/Core/HotkeyManager.h
+@@ -32,6 +32,7 @@ enum Hotkey
+   HK_EXIT,
+   HK_UNLOCK_CURSOR,
+   HK_CENTER_MOUSE,
++  HK_QUICK_MENU,
+   HK_ACTIVATE_CHAT,
+   HK_REQUEST_GOLF_CONTROL,
+ #ifdef USE_RETRO_ACHIEVEMENTS
+diff --git a/Source/Core/Core/State.cpp b/Source/Core/Core/State.cpp
+index a58ce74..f538c00 100644
+--- a/Source/Core/Core/State.cpp
++++ b/Source/Core/Core/State.cpp
+@@ -995,6 +995,11 @@ void SaveFirstSaved(Core::System& system)
+ }
+ 
+ // Load the last state before loading the state
++bool CanUndoLoadState()
++{
++  return !s_undo_load_buffer.empty();
++}
++
+ void UndoLoadState(Core::System& system)
+ {
+   if (!CheckIfStateLoadIsAllowed(system))
+diff --git a/Source/Core/Core/State.h b/Source/Core/Core/State.h
+index e1bf338..8369d75 100644
+--- a/Source/Core/Core/State.h
++++ b/Source/Core/Core/State.h
+@@ -113,6 +113,8 @@ void LoadLastSaved(Core::System& system, int i = 1);
+ void SaveFirstSaved(Core::System& system);
+ void UndoSaveState(Core::System& system);
+ void UndoLoadState(Core::System& system);
++// Whether a state has been loaded since the game was started. Only reliable while it is paused.
++bool CanUndoLoadState();
+ 
+ // for calling back into UI code without introducing a dependency on it in core
+ using AfterLoadCallbackFunc = std::function<void()>;
+diff --git a/Source/Core/DolphinQt/HotkeyScheduler.cpp b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+index 478454e..9a878f1 100644
+--- a/Source/Core/DolphinQt/HotkeyScheduler.cpp
++++ b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+@@ -4,6 +4,8 @@
+ #include "DolphinQt/HotkeyScheduler.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <chrono>
+ #include <cmath>
+ #include <thread>
+ 
+@@ -26,6 +28,7 @@
+ #include "Core/FreeLookManager.h"
+ #include "Core/HotkeyManager.h"
+ #include "Core/IOS/IOS.h"
++#include "Core/NetPlayProto.h"
+ #include "Core/State.h"
+ #include "Core/System.h"
+ #include "Core/WiiUtils.h"
+@@ -40,6 +43,7 @@
+ #include "InputCommon/ControllerInterface/ControllerInterface.h"
+ 
+ #include "VideoCommon/OnScreenDisplay.h"
++#include "VideoCommon/QuickMenu.h"
+ #include "VideoCommon/VideoConfig.h"
+ 
+ constexpr const char* DUBOIS_ALGORITHM_SHADER = "dubois";
+@@ -140,6 +144,156 @@ static void HandleFrameStepHotkeys()
+   }
+ }
+ 
++// Pausing has to be done by the host thread, which reports back with this.
++enum class QuickMenuRequest
++{
++  None,
++  Pausing,
++  Paused,
++};
++static std::atomic<QuickMenuRequest> s_quick_menu_request = QuickMenuRequest::None;
++
++static void RequestQuickMenu()
++{
++  if (NetPlay::IsNetPlayRunning())
++  {
++    OSD::AddMessage("The quick menu is not available during NetPlay");
++    return;
++  }
++
++  s_quick_menu_request = QuickMenuRequest::Pausing;
++  Core::QueueHostJob([](Core::System& system) {
++    // This is refused in some cases, such as when pausing too often in hardcore mode.
++    Core::SetState(system, Core::State::Paused);
++    s_quick_menu_request = Core::GetState(system) == Core::State::Paused ?
++                               QuickMenuRequest::Paused :
++                               QuickMenuRequest::None;
++  });
++}
++
++static void CloseQuickMenuAndResume(void (*before_resuming)(Core::System&) = nullptr)
++{
++  QuickMenu::Close();
++  QuickMenu::SetGameInputBlocked(true);
++
++  Core::QueueHostJob([before_resuming](Core::System& system) {
++    if (before_resuming)
++      before_resuming(system);
++
++    // The game may read a controller before the input gate is next updated.
++    Core::RunOnCPUThread(system, [] { ControlReference::SetInputGate(false); });
++    Core::SetState(system, Core::State::Running);
++
++    // Keep the settings that were changed in the menu, even if Dolphin doesn't get to exit normally.
++    Config::Save();
++  });
++}
++
++bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
++{
++  using Clock = std::chrono::steady_clock;
++  constexpr auto REDRAW_INTERVAL = std::chrono::milliseconds{16};
++  constexpr auto MAX_INPUT_BLOCK = std::chrono::milliseconds{500};
++  static Clock::time_point s_next_redraw;
++  static Clock::time_point s_unblock_time;
++
++  const bool toggled = IsHotkey(HK_QUICK_MENU);
++  const Core::State state = Core::GetState(system);
++  const u32 held = accept_input ? QuickMenu::GetHeldButtons(system) : 0;
++
++  // The game was resumed or stopped by something else.
++  if (QuickMenu::IsOpen() && state != Core::State::Paused)
++    QuickMenu::Close();
++
++  if (!QuickMenu::IsOpen())
++  {
++    if (QuickMenu::IsGameInputBlocked())
++    {
++      const bool still_held = IsHotkey(HK_QUICK_MENU, true) ||
++                              (held & (QuickMenu::BUTTON_CONFIRM | QuickMenu::BUTTON_BACK)) != 0;
++      if (!still_held || Clock::now() >= s_unblock_time)
++        QuickMenu::SetGameInputBlocked(false);
++    }
++
++    if (state != Core::State::Running && state != Core::State::Paused)
++    {
++      s_quick_menu_request = QuickMenuRequest::None;
++      return false;
++    }
++
++    if (s_quick_menu_request == QuickMenuRequest::None)
++    {
++      if (toggled)
++        RequestQuickMenu();
++      return false;
++    }
++
++    if (s_quick_menu_request != QuickMenuRequest::Paused)
++      return false;
++
++    s_quick_menu_request = QuickMenuRequest::None;
++    if (state != Core::State::Paused)
++      return false;
++    QuickMenu::Open(held);
++    s_next_redraw = {};
++  }
++
++  // Take note of the other hotkeys that are held, so that they don't trigger on closing the menu.
++  for (int i = 0; i < NUM_HOTKEYS; ++i)
++    IsHotkey(i);
++
++  const auto now = Clock::now();
++  s_unblock_time = now + MAX_INPUT_BLOCK;
++
++  const QuickMenu::Action action =
++      toggled ? QuickMenu::Action::Resume : QuickMenu::Update(system, held);
++  switch (action)
++  {
++  case QuickMenu::Action::None:
++    break;
++  case QuickMenu::Action::Resume:
++    CloseQuickMenuAndResume();
++    break;
++  case QuickMenu::Action::SaveState:
++    CloseQuickMenuAndResume([](Core::System& s) { State::SaveSelected(s); });
++    break;
++  case QuickMenu::Action::LoadState:
++    CloseQuickMenuAndResume([](Core::System& s) { State::LoadSelected(s); });
++    break;
++  case QuickMenu::Action::UndoLoadState:
++    CloseQuickMenuAndResume([](Core::System& s) { State::UndoLoadState(s); });
++    break;
++  case QuickMenu::Action::NextStateSlot:
++    emit IncrementSelectedStateSlotHotkey();
++    break;
++  case QuickMenu::Action::PreviousStateSlot:
++    emit DecrementSelectedStateSlotHotkey();
++    break;
++  case QuickMenu::Action::TakeScreenshot:
++    // It is taken of the next frame.
++    CloseQuickMenuAndResume([](Core::System&) { Core::SaveScreenShot(); });
++    break;
++  case QuickMenu::Action::ToggleFullscreen:
++    emit FullScreenHotkey();
++    break;
++  case QuickMenu::Action::Reset:
++    CloseQuickMenuAndResume();
++    emit ResetHotkey();
++    break;
++  case QuickMenu::Action::Stop:
++    QuickMenu::Close();
++    emit QuickMenuStop();
++    break;
++  }
++
++  if (QuickMenu::IsOpen() && now >= s_next_redraw)
++  {
++    QuickMenu::Redraw();
++    s_next_redraw = now + REDRAW_INTERVAL;
++  }
++  return true;
++}
++
+ void HotkeyScheduler::Run()
+ {
+   Common::SetCurrentThreadName("HotkeyScheduler");
+@@ -166,11 +320,16 @@ void HotkeyScheduler::Run()
+ 
+       HotkeyManagerEmu::GetStatus(false);
+ 
++      const bool has_focus = ControlReference::GetInputGate();
++
+       // Everything else on the host thread (controller config dialog) should always get input.
+       ControlReference::SetInputGate(true);
+ 
+       HotkeyManagerEmu::GetStatus(true);
+ 
++      if (HandleQuickMenu(system, has_focus))
++        continue;
++
+       // Open
+       if (IsHotkey(HK_OPEN))
+         emit Open();
+diff --git a/Source/Core/DolphinQt/HotkeyScheduler.h b/Source/Core/DolphinQt/HotkeyScheduler.h
+index 301d1c1..e7707d2 100644
+--- a/Source/Core/DolphinQt/HotkeyScheduler.h
++++ b/Source/Core/DolphinQt/HotkeyScheduler.h
+@@ -11,6 +11,11 @@
+ #include "Common/Flag.h"
+ #include "InputCommon/InputProfile.h"
+ 
++namespace Core
++{
++class System;
++}
++
+ class HotkeyScheduler : public QObject
+ {
+   Q_OBJECT
+@@ -71,8 +76,12 @@ signals:
+   void SkylandersPortalHotkey();
+   void InfinityBaseHotkey();
+ 
++  void QuickMenuStop();
++
+ private:
+   void Run();
++  // Returns whether the quick menu is in use, in which case it is the only thing to get input.
++  bool HandleQuickMenu(Core::System& system, bool accept_input);
+   void CheckDebuggingHotkeys();
+   void CheckGBAHotkeys();
+ 
+diff --git a/Source/Core/DolphinQt/MainWindow.cpp b/Source/Core/DolphinQt/MainWindow.cpp
+index 64a166e..390a061 100644
+--- a/Source/Core/DolphinQt/MainWindow.cpp
++++ b/Source/Core/DolphinQt/MainWindow.cpp
+@@ -618,6 +618,12 @@ void MainWindow::ConnectHotkeys()
+   connect(m_hotkey_scheduler, &HotkeyScheduler::RefreshGameListHotkey, this,
+           &MainWindow::RefreshGameList);
+   connect(m_hotkey_scheduler, &HotkeyScheduler::StopHotkey, this, &MainWindow::RequestStop);
++  connect(m_hotkey_scheduler, &HotkeyScheduler::QuickMenuStop, this, [this] {
++    // The menu has already asked, and the message box can't be used with a controller.
++    m_stop_confirmed = true;
++    RequestStop();
++    m_stop_confirmed = false;
++  });
+   connect(m_hotkey_scheduler, &HotkeyScheduler::ResetHotkey, this, &MainWindow::Reset);
+   connect(m_hotkey_scheduler, &HotkeyScheduler::ScreenShotHotkey, this, &MainWindow::ScreenShot);
+   connect(m_hotkey_scheduler, &HotkeyScheduler::FullScreenHotkey, this, &MainWindow::FullScreen);
+@@ -970,7 +976,7 @@ bool MainWindow::RequestStop()
+   else
+     FullScreen();
+ 
+-  bool confirm_on_stop = Config::Get(Config::MAIN_CONFIRM_ON_STOP);
++  bool confirm_on_stop = Config::Get(Config::MAIN_CONFIRM_ON_STOP) && !m_stop_confirmed;
+ #ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
+   confirm_on_stop = confirm_on_stop || AchievementManager::GetInstance().CheckForModifications();
+ #endif  // RC_CLIENT_SUPPORTS_RAINTEGRATION
+diff --git a/Source/Core/DolphinQt/MainWindow.h b/Source/Core/DolphinQt/MainWindow.h
+index c342dc0..e32980d 100644
+--- a/Source/Core/DolphinQt/MainWindow.h
++++ b/Source/Core/DolphinQt/MainWindow.h
+@@ -247,6 +247,7 @@ private:
+   bool m_rendering_to_main;
+   bool m_stop_confirm_showing = false;
+   bool m_stop_requested = false;
++  bool m_stop_confirmed = false;
+   bool m_exit_requested = false;
+   bool m_fullscreen_requested = false;
+   bool m_is_screensaver_inhibited = false;
+diff --git a/Source/Core/DolphinQt/RenderWidget.cpp b/Source/Core/DolphinQt/RenderWidget.cpp
+index 660df4e..a9b43ef 100644
+--- a/Source/Core/DolphinQt/RenderWidget.cpp
++++ b/Source/Core/DolphinQt/RenderWidget.cpp
+@@ -30,6 +30,7 @@
+ #include "InputCommon/ControllerInterface/ControllerInterface.h"
+ 
+ #include "VideoCommon/Present.h"
++#include "VideoCommon/QuickMenu.h"
+ 
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -359,6 +360,7 @@ void RenderWidget::SetWaitingForMessageBox(bool waiting_for_message_box)
+ bool RenderWidget::event(QEvent* event)
+ {
+   PassEventToPresenter(event);
++  PassEventToQuickMenu(event);
+ 
+   switch (event->type())
+   {
+@@ -579,6 +581,50 @@ void RenderWidget::PassEventToPresenter(const QEvent* event)
+   }
+ }
+ 
++void RenderWidget::PassEventToQuickMenu(const QEvent* event)
++{
++  if (event->type() == QEvent::FocusOut || event->type() == QEvent::WindowDeactivate)
++  {
++    QuickMenu::ReleaseKeys();
++    return;
++  }
++
++  if (event->type() != QEvent::KeyPress && event->type() != QEvent::KeyRelease)
++    return;
++
++  // The menu does its own repeating.
++  const QKeyEvent* key_event = static_cast<const QKeyEvent*>(event);
++  if (key_event->isAutoRepeat())
++    return;
++
++  const bool is_down = event->type() == QEvent::KeyPress;
++  switch (key_event->key())
++  {
++  case Qt::Key_Up:
++    QuickMenu::SetKeyHeld(QuickMenu::BUTTON_UP, is_down);
++    break;
++  case Qt::Key_Down:
++    QuickMenu::SetKeyHeld(QuickMenu::BUTTON_DOWN, is_down);
++    break;
++  case Qt::Key_Left:
++    QuickMenu::SetKeyHeld(QuickMenu::BUTTON_LEFT, is_down);
++    break;
++  case Qt::Key_Right:
++    QuickMenu::SetKeyHeld(QuickMenu::BUTTON_RIGHT, is_down);
++    break;
++  case Qt::Key_Return:
++  case Qt::Key_Enter:
++    QuickMenu::SetKeyHeld(QuickMenu::BUTTON_CONFIRM, is_down);
++    break;
++  case Qt::Key_Escape:
++  case Qt::Key_Backspace:
++    QuickMenu::SetKeyHeld(QuickMenu::BUTTON_BACK, is_down);
++    break;
++  default:
++    break;
++  }
++}
++
+ void RenderWidget::SetPresenterKeyMap()
+ {
+   static constexpr DolphinKeyMap key_map = {
+diff --git a/Source/Core/DolphinQt/RenderWidget.h b/Source/Core/DolphinQt/RenderWidget.h
+index d828bf3..4d5e7f3 100644
+--- a/Source/Core/DolphinQt/RenderWidget.h
++++ b/Source/Core/DolphinQt/RenderWidget.h
+@@ -41,6 +41,7 @@ private:
+   void OnKeepOnTopChanged(bool top);
+   void UpdateCursor();
+   void PassEventToPresenter(const QEvent* event);
++  void PassEventToQuickMenu(const QEvent* event);
+   void SetPresenterKeyMap();
+   void dragEnterEvent(QDragEnterEvent* event) override;
+   void dropEvent(QDropEvent* event) override;
+diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
+index f4c5b2e..9ac49d0 100644
+--- a/Source/Core/VideoCommon/CMakeLists.txt
++++ b/Source/Core/VideoCommon/CMakeLists.txt
+@@ -146,6 +146,8 @@ add_library(videocommon
+   PostProcessing.h
+   Present.cpp
+   Present.h
++  QuickMenu.cpp
++  QuickMenu.h
+   RenderState.cpp
+   RenderState.h
+   Resources/CustomResourceManager.cpp
+diff --git a/Source/Core/VideoCommon/OnScreenUI.cpp b/Source/Core/VideoCommon/OnScreenUI.cpp
+index 209e96c..ff7a04b 100644
+--- a/Source/Core/VideoCommon/OnScreenUI.cpp
++++ b/Source/Core/VideoCommon/OnScreenUI.cpp
+@@ -27,6 +27,7 @@
+ #include "VideoCommon/OnScreenDisplay.h"
+ #include "VideoCommon/PerformanceMetrics.h"
+ #include "VideoCommon/Present.h"
++#include "VideoCommon/QuickMenu.h"
+ #include "VideoCommon/Statistics.h"
+ #include "VideoCommon/VertexManagerBase.h"
+ #include "VideoCommon/VideoConfig.h"
+@@ -422,6 +423,7 @@ void OnScreenUI::Finalize()
+   DrawDebugText();
+   OSD::DrawMessages();
+   DrawChallengesAndLeaderboards();
++  QuickMenu::Draw();
+   ImGui::Render();
+ 
+   // Check for font changes
+diff --git a/Source/Core/VideoCommon/QuickMenu.cpp b/Source/Core/VideoCommon/QuickMenu.cpp
+new file mode 100644
+index 0000000..bf05946
+--- /dev/null
++++ b/Source/Core/VideoCommon/QuickMenu.cpp
+@@ -0,0 +1,725 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "VideoCommon/QuickMenu.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cfloat>
++#include <chrono>
++#include <cmath>
++#include <functional>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <fmt/format.h>
++#include <imgui.h>
++
++#include "AudioCommon/AudioCommon.h"
++
++#include "Common/Config/Config.h"
++
++#include "Core/Config/GraphicsSettings.h"
++#include "Core/Config/MainSettings.h"
++#include "Core/Config/WiimoteSettings.h"
++#include "Core/ConfigManager.h"
++#include "Core/Core.h"
++#include "Core/HW/GCPad.h"
++#include "Core/HW/GCPadEmu.h"
++#include "Core/HW/SI/SI.h"
++#include "Core/HW/SI/SI_Device.h"
++#include "Core/HW/Wiimote.h"
++#include "Core/HW/WiimoteEmu/Extension/Classic.h"
++#include "Core/HW/WiimoteEmu/Extension/Nunchuk.h"
++#include "Core/HW/WiimoteEmu/WiimoteEmu.h"
++#include "Core/State.h"
++#include "Core/System.h"
++
++#include "InputCommon/ControllerEmu/Control/Control.h"
++#include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
++#include "InputCommon/ControllerEmu/ControllerEmu.h"
++#include "InputCommon/GCAdapter.h"
++#include "InputCommon/GCPadStatus.h"
++
++#include "VideoCommon/AsyncRequests.h"
++#include "VideoCommon/Present.h"
++#include "VideoCommon/VideoConfig.h"
++
++namespace QuickMenu
++{
++namespace
++{
++using Clock = std::chrono::steady_clock;
++
++constexpr auto REPEAT_DELAY = std::chrono::milliseconds{400};
++constexpr auto REPEAT_INTERVAL = std::chrono::milliseconds{90};
++
++enum class Page
++{
++  Main,
++  Graphics,
++  Sound,
++};
++
++struct Row
++{
++  std::string label;
++  // Text on the right side
++  std::function<std::string()> value = {};
++  // Left (-1) and right (1)
++  std::function<Action(int)> change = {};
++  std::function<Action()> confirm = {};
++  std::function<bool()> enabled = {};
++  // Asks for a second press before confirming
++  bool ask_first = false;
++};
++
++// What the video thread draws
++struct RowView
++{
++  std::string label;
++  std::string value;
++  bool enabled = true;
++  bool can_change = false;
++};
++
++struct View
++{
++  std::string title;
++  std::string hint;
++  std::vector<RowView> rows;
++  size_t selected = 0;
++};
++
++std::atomic<bool> s_open = false;
++std::atomic<bool> s_game_input_blocked = false;
++std::atomic<bool> s_redraw_pending = false;
++std::atomic<u32> s_keys_held = 0;
++
++std::mutex s_view_mutex;
++View s_view;
++
++// The rest is only used by the hotkey thread.
++Page s_page = Page::Main;
++std::vector<Row> s_rows;
++size_t s_selected = 0;
++size_t s_main_page_selected = 0;
++bool s_asked = false;
++// Held since before the menu was opened. They count once they have been released.
++u32 s_ignored_buttons = 0;
++u32 s_previous_buttons = 0;
++Clock::time_point s_next_repeat;
++u32 s_slot = 0;
++bool s_slot_used = false;
++
++void ShowPage(Page page);
++
++std::string OnOff(bool value)
++{
++  return value ? "On" : "Off";
++}
++
++Row ToggleRow(std::string label, const Config::Info<bool>& setting)
++{
++  const auto toggle = [&setting] {
++    Config::SetBaseOrCurrent(setting, !Config::Get(setting));
++    return Action::None;
++  };
++  return {.label = std::move(label),
++          .value = [&setting] { return OnOff(Config::Get(setting)); },
++          .change = [toggle](int) { return toggle(); },
++          .confirm = toggle};
++}
++
++// An effect that is either off or has a strength
++Row EffectRow(std::string label, const Config::Info<bool>& enabled,
++              const Config::Info<int>& strength, int maximum)
++{
++  constexpr int STEP = 10;
++  return {.label = std::move(label),
++          .value =
++              [&enabled, &strength] {
++                return Config::Get(enabled) ? fmt::format("{} %", Config::Get(strength)) : "Off";
++              },
++          .change =
++              [&enabled, &strength, maximum](int direction) {
++                const int current = Config::Get(strength);
++                if (!Config::Get(enabled))
++                {
++                  if (direction > 0)
++                    Config::SetBaseOrCurrent(enabled, true);
++                }
++                else if (direction < 0 && current <= STEP)
++                {
++                  Config::SetBaseOrCurrent(enabled, false);
++                }
++                else
++                {
++                  Config::SetBaseOrCurrent(strength,
++                                           std::clamp(current + direction * STEP, 0, maximum));
++                }
++                return Action::None;
++              },
++          .confirm =
++              [&enabled] {
++                Config::SetBaseOrCurrent(enabled, !Config::Get(enabled));
++                return Action::None;
++              }};
++}
++
++Row ActionRow(std::string label, Action action, bool ask_first = false)
++{
++  return {.label = std::move(label), .confirm = [action] { return action; }, .ask_first = ask_first};
++}
++
++Row PageRow(std::string label, Page page)
++{
++  return {.label = std::move(label), .value = [] { return std::string(">"); }, .confirm = [page] {
++            ShowPage(page);
++            return Action::None;
++          }};
++}
++
++std::vector<Row> CreateMainPage()
++{
++  std::vector<Row> rows;
++  rows.push_back(ActionRow("Resume", Action::Resume));
++  rows.push_back({.label = "State Slot",
++                  .value =
++                      [] {
++                        return s_slot_used ? fmt::format("{}", s_slot) :
++                                             fmt::format("{} (empty)", s_slot);
++                      },
++                  .change =
++                      [](int direction) {
++                        return direction > 0 ? Action::NextStateSlot : Action::PreviousStateSlot;
++                      }});
++  rows.push_back(ActionRow("Save State", Action::SaveState));
++  rows.push_back(ActionRow("Load State", Action::LoadState));
++  rows.back().enabled = [] { return s_slot_used; };
++  rows.push_back(ActionRow("Undo Load State", Action::UndoLoadState));
++  rows.back().enabled = [] { return State::CanUndoLoadState(); };
++  rows.push_back(PageRow("Graphics", Page::Graphics));
++  rows.push_back(PageRow("Sound and Speed", Page::Sound));
++  rows.push_back(ActionRow("Take Screenshot", Action::TakeScreenshot));
++  rows.push_back(ActionRow("Toggle Fullscreen", Action::ToggleFullscreen));
++  rows.push_back(ActionRow("Reset Game", Action::Reset, true));
++  rows.push_back(ActionRow("Close Game", Action::Stop, true));
++  return rows;
++}
++
++std::string GetAspectRatioName(AspectMode mode)
++{
++  switch (mode)
++  {
++  case AspectMode::Auto:
++    return "Auto";
++  case AspectMode::ForceWide:
++    return "16:9";
++  case AspectMode::ForceStandard:
++    return "4:3";
++  case AspectMode::Stretch:
++    return "Stretch";
++  default:
++    return "Custom";
++  }
++}
++
++std::vector<Row> CreateGraphicsPage()
++{
++  std::vector<Row> rows;
++  rows.push_back(
++      {.label = "Internal Resolution",
++       .value =
++           [] {
++             const int scale = Config::Get(Config::GFX_EFB_SCALE);
++             return scale == EFB_SCALE_AUTO_INTEGRAL ? "Auto" : fmt::format("{}x", scale);
++           },
++       .change =
++           [](int direction) {
++             const int scale = Config::Get(Config::GFX_EFB_SCALE);
++             const int maximum = std::max(Config::Get(Config::GFX_MAX_EFB_SCALE), scale);
++             Config::SetBaseOrCurrent(
++                 Config::GFX_EFB_SCALE,
++                 std::clamp(scale + direction, int(EFB_SCALE_AUTO_INTEGRAL), maximum));
++             return Action::None;
++           }});
++  rows.push_back(
++      {.label = "Aspect Ratio",
++       .value = [] { return GetAspectRatioName(Config::Get(Config::GFX_ASPECT_RATIO)); },
++       .change =
++           [](int direction) {
++             // The custom ones need numbers, which are entered in the settings window.
++             constexpr int COUNT = int(AspectMode::Stretch) + 1;
++             const int mode = int(Config::Get(Config::GFX_ASPECT_RATIO));
++             const int new_mode = mode >= COUNT ? 0 : (mode + direction + COUNT) % COUNT;
++             Config::SetBaseOrCurrent(Config::GFX_ASPECT_RATIO, AspectMode(new_mode));
++             return Action::None;
++           }});
++  rows.push_back(ToggleRow("Custom Textures", Config::GFX_HIRES_TEXTURES));
++  rows.push_back(ToggleRow("Material Maps", Config::GFX_HIRES_MATERIAL_MAPS));
++  rows.push_back(EffectRow("Ambient Occlusion", Config::GFX_SCENE_OCCLUSION,
++                           Config::GFX_SCENE_OCCLUSION_STRENGTH, 200));
++  rows.push_back(EffectRow("Surface Shine", Config::GFX_SURFACE_SHINE,
++                           Config::GFX_SURFACE_SHINE_STRENGTH, 200));
++  rows.push_back(
++      EffectRow("Bloom", Config::GFX_SCENE_BLOOM, Config::GFX_SCENE_BLOOM_STRENGTH, 200));
++  rows.push_back(
++      EffectRow("Sun Rays", Config::GFX_SCENE_SUN_RAYS, Config::GFX_SCENE_SUN_RAYS_STRENGTH, 200));
++  rows.push_back(
++      EffectRow("Vibrance", Config::GFX_SCENE_VIBRANCE, Config::GFX_SCENE_VIBRANCE_STRENGTH, 400));
++  rows.push_back(
++      EffectRow("Vignette", Config::GFX_SCENE_VIGNETTE, Config::GFX_SCENE_VIGNETTE_STRENGTH, 200));
++  rows.push_back(EffectRow("Tone Mapping", Config::GFX_SCENE_TONE_MAPPING,
++                           Config::GFX_SCENE_TONE_MAPPING_STRENGTH, 100));
++  rows.push_back(ToggleRow("Show FPS", Config::GFX_SHOW_FPS));
++  return rows;
++}
++
++std::vector<Row> CreateSoundPage()
++{
++  std::vector<Row> rows;
++  const auto toggle_mute = [] {
++    AudioCommon::ToggleMuteVolume(Core::System::GetInstance());
++    return Action::None;
++  };
++  rows.push_back({.label = "Volume",
++                  .value = [] { return fmt::format("{} %", Config::Get(Config::MAIN_AUDIO_VOLUME)); },
++                  .change =
++                      [](int direction) {
++                        constexpr unsigned short STEP = 5;
++                        auto& system = Core::System::GetInstance();
++                        if (direction > 0)
++                          AudioCommon::IncreaseVolume(system, STEP);
++                        else
++                          AudioCommon::DecreaseVolume(system, STEP);
++                        return Action::None;
++                      }});
++  rows.push_back({.label = "Mute",
++                  .value = [] { return OnOff(Config::Get(Config::MAIN_AUDIO_MUTED)); },
++                  .change = [toggle_mute](int) { return toggle_mute(); },
++                  .confirm = toggle_mute});
++  // Like the hotkeys, this only lasts until the game is closed.
++  rows.push_back({.label = "Speed Limit",
++                  .value =
++                      [] {
++                        const float speed = Config::Get(Config::MAIN_EMULATION_SPEED);
++                        return speed <= 0.0f ? "None" :
++                                               fmt::format("{} %", std::lround(speed * 100.0f));
++                      },
++                  .change =
++                      [](int direction) {
++                        // In steps of 10 %, with no limit after the highest one
++                        constexpr int MAXIMUM = 30;
++                        const float speed = Config::Get(Config::MAIN_EMULATION_SPEED);
++                        const int current =
++                            speed <= 0.0f ? MAXIMUM + 1 : int(std::lround(speed * 10.0f));
++                        const int step = std::clamp(current + direction, 1, MAXIMUM + 1);
++                        Config::SetCurrent(Config::MAIN_EMULATION_SPEED,
++                                           step > MAXIMUM ? 0.0f : step / 10.0f);
++                        return Action::None;
++                      },
++                  .confirm =
++                      [] {
++                        Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 1.0f);
++                        return Action::None;
++                      }});
++  return rows;
++}
++
++void ShowPage(Page page)
++{
++  if (s_page == Page::Main)
++    s_main_page_selected = s_selected;
++
++  s_page = page;
++  switch (page)
++  {
++  case Page::Main:
++    s_rows = CreateMainPage();
++    break;
++  case Page::Graphics:
++    s_rows = CreateGraphicsPage();
++    break;
++  case Page::Sound:
++    s_rows = CreateSoundPage();
++    break;
++  }
++  s_selected = page == Page::Main ? s_main_page_selected : 0;
++}
++
++void RefreshSlot()
++{
++  s_slot = State::GetSelectedSlot();
++  s_slot_used = State::GetInfoStringOfSlot(s_slot, false) != "Empty";
++}
++
++bool IsEnabled(const Row& row)
++{
++  return !row.enabled || row.enabled();
++}
++
++void UpdateView()
++{
++  View view;
++  switch (s_page)
++  {
++  case Page::Main:
++    view.title = SConfig::GetInstance().GetTitleName();
++    if (view.title.empty())
++      view.title = "Quick Menu";
++    view.hint = "A: Select    B: Resume";
++    break;
++  case Page::Graphics:
++    view.title = "Graphics";
++    view.hint = "Changes show when you resume.    B: Back";
++    break;
++  case Page::Sound:
++    view.title = "Sound and Speed";
++    view.hint = "Left and Right: Change    B: Back";
++    break;
++  }
++
++  for (size_t i = 0; i < s_rows.size(); ++i)
++  {
++    const Row& row = s_rows[i];
++    view.rows.push_back({.label = row.label,
++                         .value = row.value ? row.value() : std::string{},
++                         .enabled = IsEnabled(row),
++                         .can_change = static_cast<bool>(row.change)});
++    if (s_asked && i == s_selected)
++      view.rows.back().value = "Press again";
++  }
++  view.selected = s_selected;
++
++  std::lock_guard lock(s_view_mutex);
++  s_view = std::move(view);
++}
++
++void MoveSelection(int direction)
++{
++  const size_t count = s_rows.size();
++  do
++  {
++    s_selected = (s_selected + count + direction) % count;
++  } while (!IsEnabled(s_rows[s_selected]));
++}
++
++Action Press(u32 button)
++{
++  const bool was_asked = std::exchange(s_asked, false);
++  // Copied because changing the page replaces the rows
++  const Row row = s_rows[s_selected];
++
++  switch (button)
++  {
++  case BUTTON_UP:
++    MoveSelection(-1);
++    return Action::None;
++  case BUTTON_DOWN:
++    MoveSelection(1);
++    return Action::None;
++  case BUTTON_LEFT:
++  case BUTTON_RIGHT:
++    return row.change ? row.change(button == BUTTON_LEFT ? -1 : 1) : Action::None;
++  case BUTTON_CONFIRM:
++    if (!row.confirm || !IsEnabled(row))
++      return Action::None;
++    if (row.ask_first && !was_asked)
++    {
++      s_asked = true;
++      return Action::None;
++    }
++    return row.confirm();
++  case BUTTON_BACK:
++    if (was_asked)
++      return Action::None;
++    if (s_page == Page::Main)
++      return Action::Resume;
++    ShowPage(Page::Main);
++    return Action::None;
++  default:
++    return Action::None;
++  }
++}
++
++bool IsHeld(const ControllerEmu::ControlGroup* group, size_t index)
++{
++  return group->controls[index]->control_ref->GetState<bool>();
++}
++
++// Both D-pads and sticks start with up, down, left and right.
++u32 GetHeldDirections(const ControllerEmu::ControlGroup* group)
++{
++  u32 held = 0;
++  for (size_t i = 0; i < 4; ++i)
++  {
++    if (IsHeld(group, i))
++      held |= BUTTON_UP << i;
++  }
++  return held;
++}
++
++u32 GetHeldConfirmAndBack(const ControllerEmu::ControlGroup* buttons)
++{
++  // All controllers that are used here start with A and B.
++  return (IsHeld(buttons, 0) ? BUTTON_CONFIRM : 0) | (IsHeld(buttons, 1) ? BUTTON_BACK : 0);
++}
++
++u32 GetHeldAdapterButtons(int port)
++{
++  constexpr int STICK_THRESHOLD = 50;
++  const GCPadStatus status = GCAdapter::Input(port);
++  // Without a controller, everything is zero, which would look like a held stick.
++  if (!status.isConnected || (status.stickX == 0 && status.stickY == 0))
++    return 0;
++
++  const int x = status.stickX - GCPadStatus::MAIN_STICK_CENTER_X;
++  const int y = status.stickY - GCPadStatus::MAIN_STICK_CENTER_Y;
++  u32 held = 0;
++  if ((status.button & PAD_BUTTON_UP) != 0 || y > STICK_THRESHOLD)
++    held |= BUTTON_UP;
++  if ((status.button & PAD_BUTTON_DOWN) != 0 || y < -STICK_THRESHOLD)
++    held |= BUTTON_DOWN;
++  if ((status.button & PAD_BUTTON_LEFT) != 0 || x < -STICK_THRESHOLD)
++    held |= BUTTON_LEFT;
++  if ((status.button & PAD_BUTTON_RIGHT) != 0 || x > STICK_THRESHOLD)
++    held |= BUTTON_RIGHT;
++  if ((status.button & PAD_BUTTON_A) != 0)
++    held |= BUTTON_CONFIRM;
++  if ((status.button & PAD_BUTTON_B) != 0)
++    held |= BUTTON_BACK;
++  return held;
++}
++}  // namespace
++
++u32 GetHeldButtons(Core::System& system)
++{
++  u32 held = s_keys_held.load();
++
++  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
++
++  for (int i = 0; i < SerialInterface::MAX_SI_CHANNELS; ++i)
++  {
++    const auto device = Config::Get(Config::GetInfoForSIDevice(i));
++    if (device == SerialInterface::SIDEVICE_WIIU_ADAPTER)
++    {
++      held |= GetHeldAdapterButtons(i);
++    }
++    else if (SerialInterface::SIDevice_IsGCController(device) && Pad::IsInitialized())
++    {
++      held |= GetHeldDirections(Pad::GetGroup(i, PadGroup::DPad));
++      held |= GetHeldDirections(Pad::GetGroup(i, PadGroup::MainStick));
++      held |= GetHeldConfirmAndBack(Pad::GetGroup(i, PadGroup::Buttons));
++    }
++  }
++
++  if (system.IsWii())
++  {
++    for (int i = 0; i < MAX_WIIMOTES; ++i)
++    {
++      if (Config::Get(Config::GetInfoForWiimoteSource(i)) != WiimoteSource::Emulated)
++        continue;
++
++      using WiimoteEmu::ClassicGroup;
++      using WiimoteEmu::NunchukGroup;
++      using WiimoteEmu::WiimoteGroup;
++      const auto* const buttons = Wiimote::GetWiimoteGroup(i, WiimoteGroup::Buttons);
++      held |= GetHeldDirections(Wiimote::GetWiimoteGroup(i, WiimoteGroup::DPad));
++      held |= GetHeldConfirmAndBack(buttons);
++      // 1 and 2 are the main buttons when the Wii Remote is held sideways.
++      held |= (IsHeld(buttons, 2) ? BUTTON_BACK : 0) | (IsHeld(buttons, 3) ? BUTTON_CONFIRM : 0);
++      held |= GetHeldDirections(Wiimote::GetNunchukGroup(i, NunchukGroup::Stick));
++      held |= GetHeldDirections(Wiimote::GetClassicGroup(i, ClassicGroup::DPad));
++      held |= GetHeldDirections(Wiimote::GetClassicGroup(i, ClassicGroup::LeftStick));
++      held |= GetHeldConfirmAndBack(Wiimote::GetClassicGroup(i, ClassicGroup::Buttons));
++    }
++  }
++
++  return held;
++}
++
++void Open(u32 held_buttons)
++{
++  s_page = Page::Main;
++  s_selected = 0;
++  s_main_page_selected = 0;
++  s_asked = false;
++  s_ignored_buttons = held_buttons;
++  s_previous_buttons = 0;
++  RefreshSlot();
++  ShowPage(Page::Main);
++  UpdateView();
++  s_redraw_pending = false;
++  s_open = true;
++}
++
++void Close()
++{
++  s_open = false;
++}
++
++bool IsOpen()
++{
++  return s_open;
++}
++
++Action Update(Core::System& system, u32 held_buttons)
++{
++  s_ignored_buttons &= held_buttons;
++  const u32 held = held_buttons & ~s_ignored_buttons;
++  const u32 pressed = held & ~s_previous_buttons;
++  const bool changed = held != std::exchange(s_previous_buttons, held);
++
++  if (State::GetSelectedSlot() != s_slot)
++    RefreshSlot();
++
++  constexpr u32 REPEATING = BUTTON_UP | BUTTON_DOWN | BUTTON_LEFT | BUTTON_RIGHT;
++  const auto now = Clock::now();
++  u32 active = pressed;
++  if (changed)
++  {
++    s_next_repeat = now + REPEAT_DELAY;
++  }
++  else if ((held & REPEATING) != 0 && now >= s_next_repeat)
++  {
++    active = held & REPEATING;
++    s_next_repeat = now + REPEAT_INTERVAL;
++  }
++
++  // One at a time, so that a diagonal push of a stick doesn't do two things.
++  const Action action = active != 0 ? Press(active & (~active + 1)) : Action::None;
++  UpdateView();
++  return action;
++}
++
++void Redraw()
++{
++  // Skipped while the last one hasn't finished, so that they can't pile up.
++  if (s_redraw_pending.exchange(true))
++    return;
++
++  Core::QueueHostJob([](Core::System& host_system) {
++    Core::RunOnCPUThread(host_system, [&host_system] {
++      if (Core::GetState(host_system) != Core::State::Paused)
++      {
++        s_redraw_pending = false;
++        return;
++      }
++      AsyncRequests::GetInstance()->PushEvent([] {
++        if (g_presenter)
++          g_presenter->Present();
++        s_redraw_pending = false;
++      });
++    });
++  });
++}
++
++void SetGameInputBlocked(bool blocked)
++{
++  s_game_input_blocked = blocked;
++}
++
++bool IsGameInputBlocked()
++{
++  return s_game_input_blocked;
++}
++
++void SetKeyHeld(Button button, bool held)
++{
++  if (held)
++    s_keys_held |= button;
++  else
++    s_keys_held &= ~u32(button);
++}
++
++void ReleaseKeys()
++{
++  s_keys_held = 0;
++}
++
++void Draw()
++{
++  if (!s_open)
++    return;
++
++  std::lock_guard lock(s_view_mutex);
++  if (s_view.rows.empty())
++    return;
++
++  constexpr ImU32 DIM_COLOR = IM_COL32(0, 0, 0, 110);
++  constexpr ImU32 PANEL_COLOR = IM_COL32(18, 20, 26, 235);
++  constexpr ImU32 LINE_COLOR = IM_COL32(255, 255, 255, 50);
++  constexpr ImU32 SELECTED_COLOR = IM_COL32(48, 110, 190, 255);
++  constexpr ImU32 TEXT_COLOR = IM_COL32(240, 240, 240, 255);
++  constexpr ImU32 HINT_COLOR = IM_COL32(185, 190, 200, 255);
++  constexpr ImU32 DISABLED_COLOR = IM_COL32(125, 130, 140, 255);
++
++  // Drawn behind other windows, which keeps messages readable.
++  ImDrawList* const draw_list = ImGui::GetBackgroundDrawList();
++  ImFont* const font = ImGui::GetFont();
++  const ImVec2 screen = ImGui::GetIO().DisplaySize;
++
++  // Everything is relative to the text, which is made to fit the window.
++  const float line_count = static_cast<float>(s_view.rows.size()) * 1.5f + 7.0f;
++  const float text_size =
++      std::floor(std::max(std::min({screen.y / 28.0f, screen.y / line_count, screen.x / 26.0f}),
++                          8.0f));
++  const float row_height = std::floor(text_size * 1.5f);
++  const float padding = std::floor(text_size);
++  const float width = std::min(text_size * 24.0f, screen.x);
++  const float height = padding * 2.0f + text_size * 4.0f + row_height * s_view.rows.size();
++  const ImVec2 top_left{std::floor((screen.x - width) / 2.0f),
++                        std::floor(std::max((screen.y - height) / 2.0f, 0.0f))};
++  const float left = top_left.x + padding;
++  const float right = top_left.x + width - padding;
++
++  const auto get_width = [&](const std::string& text, float size) {
++    return font->CalcTextSizeA(size, FLT_MAX, 0.0f, text.c_str()).x;
++  };
++  const auto add_text = [&](float x, float y, float size, ImU32 color, const std::string& text,
++                            float max_x) {
++    const ImVec4 clip{x, y, max_x, y + size * 1.5f};
++    draw_list->AddText(font, size, ImVec2(std::floor(x), std::floor(y)), color, text.c_str(),
++                       nullptr, 0.0f, &clip);
++  };
++
++  draw_list->AddRectFilled(ImVec2(0.0f, 0.0f), screen, DIM_COLOR);
++  draw_list->AddRectFilled(top_left, ImVec2(top_left.x + width, top_left.y + height), PANEL_COLOR,
++                           text_size * 0.4f);
++
++  float y = top_left.y + padding;
++  add_text(left, y, std::floor(text_size * 1.2f), TEXT_COLOR, s_view.title, right);
++  y = std::floor(y + text_size * 1.7f);
++  draw_list->AddLine(ImVec2(left, y), ImVec2(right, y), LINE_COLOR);
++  y = std::floor(y + text_size * 0.4f);
++
++  for (size_t i = 0; i < s_view.rows.size(); ++i)
++  {
++    const RowView& row = s_view.rows[i];
++    const bool selected = i == s_view.selected;
++    if (selected)
++    {
++      draw_list->AddRectFilled(ImVec2(left - padding * 0.5f, y),
++                               ImVec2(right + padding * 0.5f, y + row_height), SELECTED_COLOR,
++                               text_size * 0.25f);
++    }
++
++    const std::string value =
++        selected && row.can_change ? fmt::format("<  {}  >", row.value) : row.value;
++    const float value_x = right - get_width(value, text_size);
++    const float text_y = y + (row_height - text_size) / 2.0f;
++    const ImU32 color = row.enabled ? TEXT_COLOR : DISABLED_COLOR;
++    add_text(left, text_y, text_size, color, row.label, value_x);
++    add_text(value_x, text_y, text_size, color, value, right + padding * 0.5f);
++    y += row_height;
++  }
++
++  y = std::floor(y + text_size * 0.4f);
++  draw_list->AddLine(ImVec2(left, y), ImVec2(right, y), LINE_COLOR);
++  y += text_size * 0.5f;
++  add_text(left, y, std::floor(text_size * 0.75f), HINT_COLOR, s_view.hint, right);
++}
++}  // namespace QuickMenu
+diff --git a/Source/Core/VideoCommon/QuickMenu.h b/Source/Core/VideoCommon/QuickMenu.h
+new file mode 100644
+index 0000000..f403aba
+--- /dev/null
++++ b/Source/Core/VideoCommon/QuickMenu.h
+@@ -0,0 +1,68 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Common/CommonTypes.h"
++
++namespace Core
++{
++class System;
++}
++
++// A menu drawn over a paused game, which can be used with a controller or the keyboard.
++//
++// The hotkey thread owns the menu: it opens and closes it, feeds it input, and carries out what the
++// player chooses. The video thread only draws the most recent contents.
++namespace QuickMenu
++{
++enum Button : u32
++{
++  BUTTON_UP = 1 << 0,
++  BUTTON_DOWN = 1 << 1,
++  BUTTON_LEFT = 1 << 2,
++  BUTTON_RIGHT = 1 << 3,
++  BUTTON_CONFIRM = 1 << 4,
++  BUTTON_BACK = 1 << 5,
++};
++
++// What the hotkey thread has to do after an update. Changes to settings are made by the menu.
++enum class Action
++{
++  None,
++  Resume,
++  SaveState,
++  LoadState,
++  UndoLoadState,
++  NextStateSlot,
++  PreviousStateSlot,
++  TakeScreenshot,
++  ToggleFullscreen,
++  Reset,
++  Stop,
++};
++
++// The following are called from the hotkey thread.
++
++// The buttons that are held on any emulated controller, or on the keyboard.
++u32 GetHeldButtons(Core::System& system);
++
++void Open(u32 held_buttons);
++void Close();
++bool IsOpen();
++Action Update(Core::System& system, u32 held_buttons);
++
++// Draws the paused game again, with the menu if it is open.
++void Redraw();
++
++// While set, games see no input, so that a button which closes the menu doesn't reach the game.
++void SetGameInputBlocked(bool blocked);
++bool IsGameInputBlocked();
++
++// Called from the UI thread.
++void SetKeyHeld(Button button, bool held);
++void ReleaseKeys();
++
++// Called from the video thread, during an ImGui frame.
++void Draw();
++}  // namespace QuickMenu
+-- 
+2.43.0
+
