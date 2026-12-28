@@ -1,0 +1,2334 @@
+From a393a605918efd17fcdf0b87c038299db9c53b69 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 01:22:47 +0000
+Subject: [PATCH] Core: Add favorites, a custom order and cheat files to cheats
+
+Favorites come first and the order is kept, in the quick menu and in the
+cheat windows. Cheats can be loaded from INI, text, CHT and GCT files, and
+are added to those of the game or replace them. Replacing first saves a
+copy of the user's cheats.
+
+Gecko codes with a hook now stay active until the game is closed no
+matter where they are turned off, and windows that show the cheats load
+them again when something else has changed them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPq53mFqkKrEJzKDShC
+---
+ Source/Core/Core/ActionReplay.cpp             |   3 +
+ Source/Core/Core/ActionReplay.h               |   4 +
+ Source/Core/Core/CMakeLists.txt               |   2 +
+ Source/Core/Core/CheatCodes.h                 |  67 +++
+ Source/Core/Core/CheatFile.cpp                | 514 ++++++++++++++++++
+ Source/Core/Core/CheatFile.h                  |  71 +++
+ Source/Core/Core/GeckoCode.cpp                |  45 ++
+ Source/Core/Core/GeckoCode.h                  |   7 +
+ Source/Core/Core/GeckoCodeConfig.cpp          |   3 +
+ Source/Core/DolphinQt/CMakeLists.txt          |   2 +
+ Source/Core/DolphinQt/Config/ARCodeWidget.cpp | 104 +++-
+ Source/Core/DolphinQt/Config/ARCodeWidget.h   |   8 +
+ .../Core/DolphinQt/Config/GeckoCodeWidget.cpp | 101 +++-
+ .../Core/DolphinQt/Config/GeckoCodeWidget.h   |   8 +
+ .../Core/DolphinQt/Config/LoadCheatFile.cpp   |  63 +++
+ Source/Core/DolphinQt/Config/LoadCheatFile.h  |  17 +
+ Source/Core/DolphinQt/HotkeyScheduler.cpp     |   6 +-
+ Source/Core/DolphinQt/RenderWidget.cpp        |   6 +
+ Source/Core/DolphinQt/Settings.h              |   2 +
+ Source/Core/VideoCommon/QuickMenu.cpp         | 385 +++++++++----
+ Source/Core/VideoCommon/QuickMenu.h           |   6 +-
+ Source/UnitTests/Core/CMakeLists.txt          |   1 +
+ Source/UnitTests/Core/CheatFileTest.cpp       | 141 +++++
+ 23 files changed, 1452 insertions(+), 114 deletions(-)
+ create mode 100644 Source/Core/Core/CheatFile.cpp
+ create mode 100644 Source/Core/Core/CheatFile.h
+ create mode 100644 Source/Core/DolphinQt/Config/LoadCheatFile.cpp
+ create mode 100644 Source/Core/DolphinQt/Config/LoadCheatFile.h
+ create mode 100644 Source/UnitTests/Core/CheatFileTest.cpp
+
+diff --git a/Source/Core/Core/ActionReplay.cpp b/Source/Core/Core/ActionReplay.cpp
+index 9dbb045..5b85d9a 100644
+--- a/Source/Core/Core/ActionReplay.cpp
++++ b/Source/Core/Core/ActionReplay.cpp
+@@ -260,6 +260,8 @@ std::vector<ARCode> LoadCodes(const Common::IniFile& global_ini, const Common::I
+     }
+   }
+ 
++  ReadOrderAndFavorites(local_ini, "ActionReplay", &codes);
++
+   return codes;
+ }
+ 
+@@ -287,6 +289,7 @@ void SaveCodes(Common::IniFile* local_ini, std::span<const ARCode> codes)
+   local_ini->SetLines("ActionReplay_Enabled", enabled_lines);
+   local_ini->SetLines("ActionReplay_Disabled", disabled_lines);
+   local_ini->SetLines("ActionReplay", lines);
++  WriteOrderAndFavorites(local_ini, "ActionReplay", codes);
+ }
+ 
+ std::variant<std::monostate, AREntry, EncryptedLine> DeserializeLine(const std::string& line)
+diff --git a/Source/Core/Core/ActionReplay.h b/Source/Core/Core/ActionReplay.h
+index 694493e..5639e0f 100644
+--- a/Source/Core/Core/ActionReplay.h
++++ b/Source/Core/Core/ActionReplay.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <cstddef>
+ #include <span>
+ #include <string>
+ #include <variant>
+@@ -41,6 +42,9 @@ struct ARCode
+   bool enabled = false;
+   bool default_enabled = false;
+   bool user_defined = false;
++  bool favorite = false;
++  // Among the codes of the game, before the user changed the order
++  size_t default_position = 0;
+ };
+ 
+ void RunAllActive(const Core::CPUThreadGuard& cpu_guard);
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index 93102fa..193d888 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -18,6 +18,8 @@ add_library(core
+   BootManager.cpp
+   BootManager.h
+   CheatCodes.h
++  CheatFile.cpp
++  CheatFile.h
+   CheatGeneration.cpp
+   CheatGeneration.h
+   CheatSearch.cpp
+diff --git a/Source/Core/Core/CheatCodes.h b/Source/Core/Core/CheatCodes.h
+index fc73b10..a2757ef 100644
+--- a/Source/Core/Core/CheatCodes.h
++++ b/Source/Core/Core/CheatCodes.h
+@@ -3,7 +3,14 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
++#include <cstddef>
++#include <functional>
++#include <span>
+ #include <string>
++#include <string_view>
++#include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
+ #include "Common/IniFile.h"
+@@ -36,3 +43,63 @@ void ReadEnabledAndDisabled(const Common::IniFile& ini, const std::string& secti
+   ReadEnabledOrDisabled(ini, section + "_Enabled", true, codes);
+   ReadEnabledOrDisabled(ini, section + "_Disabled", false, codes);
+ }
++
++// The order of the codes and the favorites are kept apart from the codes, because codes that come
++// with Dolphin aren't part of the user's file. Favorites always come first.
++template <typename T>
++void ReadOrderAndFavorites(const Common::IniFile& ini, const std::string& section,
++                           std::vector<T>* codes)
++{
++  for (size_t i = 0; i < codes->size(); ++i)
++    (*codes)[i].default_position = i;
++
++  std::vector<std::string> lines;
++  ini.GetLines(section + "_Order", &lines, false);
++  if (!lines.empty())
++  {
++    std::unordered_map<std::string_view, size_t> positions;
++    for (size_t i = 0; i < lines.size(); ++i)
++    {
++      if (lines[i].starts_with('$'))
++        positions.try_emplace(std::string_view{lines[i]}.substr(1), i);
++    }
++    // Codes that aren't listed go to the end.
++    const auto get_position = [&](const T& code) {
++      const auto it = positions.find(code.name);
++      return it != positions.end() ? it->second : lines.size();
++    };
++    std::ranges::stable_sort(*codes, {}, get_position);
++  }
++
++  ini.GetLines(section + "_Favorites", &lines, false);
++  for (T& code : *codes)
++  {
++    code.favorite = std::ranges::any_of(lines, [&code](const std::string& line) {
++      return line.starts_with('$') && std::string_view{line}.substr(1) == code.name;
++    });
++  }
++  std::ranges::stable_partition(*codes, std::identity{}, &T::favorite);
++}
++
++template <typename T>
++void WriteOrderAndFavorites(Common::IniFile* ini, const std::string& section,
++                            std::span<const T> codes)
++{
++  // The user's codes are saved in order after the ones that come with Dolphin. The order only has
++  // to be written down if this isn't enough to restore it.
++  const bool is_default_order = std::ranges::is_sorted(codes, {}, [](const T& code) {
++    return std::pair{code.user_defined, code.user_defined ? size_t{0} : code.default_position};
++  });
++
++  std::vector<std::string> order;
++  std::vector<std::string> favorites;
++  for (const T& code : codes)
++  {
++    if (!is_default_order)
++      order.emplace_back('$' + code.name);
++    if (code.favorite)
++      favorites.emplace_back('$' + code.name);
++  }
++  ini->SetLines(section + "_Order", std::move(order));
++  ini->SetLines(section + "_Favorites", std::move(favorites));
++}
+diff --git a/Source/Core/Core/CheatFile.cpp b/Source/Core/Core/CheatFile.cpp
+new file mode 100644
+index 0000000..4f879a0
+--- /dev/null
++++ b/Source/Core/Core/CheatFile.cpp
+@@ -0,0 +1,514 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Core/CheatFile.h"
++
++#include <algorithm>
++#include <array>
++#include <cctype>
++#include <chrono>
++#include <ctime>
++#include <map>
++#include <optional>
++#include <string_view>
++#include <utility>
++#include <variant>
++
++#include <fmt/chrono.h>
++#include <fmt/format.h>
++
++#include "Common/CommonPaths.h"
++#include "Common/FileSearch.h"
++#include "Common/FileUtil.h"
++#include "Common/IniFile.h"
++#include "Common/StringUtil.h"
++#include "Common/Swap.h"
++#include "Common/TimeUtil.h"
++
++#include "Core/ConfigManager.h"
++#include "Core/GeckoCodeConfig.h"
++
++namespace CheatFile
++{
++namespace
++{
++constexpr size_t MAX_FILE_SIZE = 16 * 1024 * 1024;
++
++enum class LineType
++{
++  Text,
++  Code,
++  EncryptedCode,
++  // Has letters in place of digits that the user is supposed to fill in
++  Placeholder,
++};
++
++bool IsHex(std::string_view text)
++{
++  return std::ranges::all_of(text, [](unsigned char c) { return std::isxdigit(c) != 0; });
++}
++
++bool HasDigit(std::string_view text)
++{
++  return std::ranges::any_of(text, [](unsigned char c) { return std::isdigit(c) != 0; });
++}
++
++LineType GetLineType(std::string_view line)
++{
++  if (line.size() == 17 && line[8] == ' ')
++  {
++    const std::string_view address = line.substr(0, 8);
++    const std::string_view data = line.substr(9);
++    if (IsHex(address) && IsHex(data))
++      return LineType::Code;
++
++    const auto is_placeholder = [](unsigned char c) {
++      return std::isalnum(c) != 0 || c == '?' || c == '-';
++    };
++    const bool has_code_type = IsHex(address.substr(0, 2)) && HasDigit(address.substr(0, 2));
++    if ((IsHex(address) || IsHex(data) || has_code_type) &&
++        std::ranges::all_of(address, is_placeholder) && std::ranges::all_of(data, is_placeholder))
++    {
++      return LineType::Placeholder;
++    }
++  }
++
++  if (line.size() == 15 && line[4] == '-' && line[9] == '-')
++  {
++    const auto is_letter_or_digit = [](unsigned char c) { return std::isalnum(c) != 0; };
++    if (HasDigit(line) && std::ranges::all_of(line.substr(0, 4), is_letter_or_digit) &&
++        std::ranges::all_of(line.substr(5, 4), is_letter_or_digit) &&
++        std::ranges::all_of(line.substr(10), is_letter_or_digit))
++    {
++      return LineType::EncryptedCode;
++    }
++  }
++
++  return LineType::Text;
++}
++
++struct TextCode
++{
++  std::string name;
++  std::vector<std::string> lines;
++  std::vector<std::string> notes;
++  bool is_encrypted = false;
++  bool is_valid = true;
++};
++
++// Adds the code to a temporary INI file, which is then loaded like that of a game.
++class IniBuilder
++{
++public:
++  void Add(TextCode code, CodeType type)
++  {
++    // The start and the end of a whole list of Gecko codes would end the game's list early.
++    std::erase(code.lines, "00D0C0DE 00D0C0DE");
++    if (!code.lines.empty() && code.lines.back() == "F0000000 00000000")
++      code.lines.pop_back();
++
++    if (code.lines.empty() || !code.is_valid)
++      return;
++
++    if (code.is_encrypted)
++      type = CodeType::ActionReplay;
++
++    // These characters would start a comment or a different kind of line.
++    std::erase_if(code.name, [](unsigned char c) { return c == '#' || c < ' '; });
++    code.name = StripWhitespace(code.name);
++    if (code.name.empty() || code.name.starts_with('['))
++      code.name = fmt::format("Cheat {} {}", ++m_unnamed_count, code.name);
++
++    auto& lines = type == CodeType::ActionReplay ? m_ar_lines : m_gecko_lines;
++    lines.push_back('$' + StripWhitespaceToString(code.name));
++    std::ranges::move(code.lines, std::back_inserter(lines));
++    if (type == CodeType::Gecko)
++    {
++      for (const std::string& note : code.notes)
++        lines.push_back('*' + note);
++    }
++  }
++
++  Cheats Load()
++  {
++    Common::IniFile ini;
++    ini.SetLines("ActionReplay", std::move(m_ar_lines));
++    ini.SetLines("Gecko", std::move(m_gecko_lines));
++    return {.ar_codes = ActionReplay::LoadCodes({}, ini), .gecko_codes = Gecko::LoadCodes({}, ini)};
++  }
++
++private:
++  static std::string StripWhitespaceToString(std::string_view text)
++  {
++    return std::string(StripWhitespace(text));
++  }
++
++  std::vector<std::string> m_ar_lines;
++  std::vector<std::string> m_gecko_lines;
++  int m_unnamed_count = 0;
++};
++
++void AddCodeLine(TextCode* code, std::string_view line, LineType type)
++{
++  code->lines.emplace_back(line);
++  if (type == LineType::Code)
++    Common::ToUpper(&code->lines.back());
++  code->is_encrypted |= type == LineType::EncryptedCode;
++  code->is_valid &= type != LineType::Placeholder;
++}
++
++// The lines of a CHT file look like: cheat0_desc = "Infinite Health"
++Cheats ParseCht(const std::vector<std::string>& lines, CodeType default_type)
++{
++  std::map<u32, TextCode> codes;
++  for (const std::string& line : lines)
++  {
++    const size_t equals = line.find('=');
++    if (!line.starts_with("cheat") || equals == std::string::npos)
++      continue;
++
++    const std::string key{StripWhitespace(std::string_view{line}.substr(0, equals))};
++    const std::string value{
++        StripQuotes(StripWhitespace(std::string_view{line}.substr(equals + 1)))};
++    const size_t underscore = key.find('_');
++    u32 index = 0;
++    if (underscore == std::string::npos || !TryParse(key.substr(5, underscore - 5), &index, 10))
++      continue;
++
++    const std::string_view field = std::string_view{key}.substr(underscore + 1);
++    if (field == "desc")
++    {
++      codes[index].name = value;
++    }
++    else if (field == "code")
++    {
++      // Lines are separated with "+", and in some files, so are the two halves of a line.
++      std::vector<std::string> parts;
++      std::string part;
++      for (const char c : value + '+')
++      {
++        if (c != '+' && c != ' ' && c != '\t' && c != ';')
++          part += c;
++        else if (!part.empty())
++          parts.push_back(std::exchange(part, {}));
++      }
++      for (size_t i = 0; i < parts.size(); ++i)
++      {
++        std::string code_line = parts[i];
++        if (GetLineType(code_line) != LineType::EncryptedCode && i + 1 < parts.size())
++          code_line += ' ' + parts[++i];
++        const LineType type = GetLineType(code_line);
++        AddCodeLine(&codes[index], code_line, type);
++        codes[index].is_valid &= type != LineType::Text;
++      }
++    }
++  }
++
++  IniBuilder builder;
++  for (auto& [index, code] : codes)
++    builder.Add(std::move(code), default_type);
++  return builder.Load();
++}
++
++// Codes are separated by empty lines, or start with a line such as "$Infinite Health". Files can
++// have sections like in an INI file, which tell the type.
++Cheats ParseText(const std::vector<std::string>& lines, CodeType default_type)
++{
++  IniBuilder builder;
++  TextCode code;
++  CodeType type = default_type;
++  bool in_code_section = true;
++
++  const auto finish_code = [&] {
++    if (code.lines.empty())
++    {
++      // The name may be separated from its code.
++      code.notes.clear();
++      return;
++    }
++    builder.Add(std::exchange(code, {}), type);
++  };
++
++  for (std::string_view line : lines)
++  {
++    if (line.starts_with('[') && line.ends_with(']'))
++    {
++      finish_code();
++      code = {};
++      const std::string_view section = line.substr(1, line.size() - 2);
++      const bool is_ar = Common::CaseInsensitiveEquals(section, "ActionReplay");
++      const bool is_gecko = Common::CaseInsensitiveEquals(section, "Gecko");
++      in_code_section = is_ar || is_gecko;
++      if (in_code_section)
++        type = is_ar ? CodeType::ActionReplay : CodeType::Gecko;
++      continue;
++    }
++    if (!in_code_section)
++      continue;
++
++    if (line.empty())
++    {
++      finish_code();
++      continue;
++    }
++    if (line.starts_with('$') || line.starts_with("+$"))
++    {
++      finish_code();
++      code = {};
++      code.name = line.substr(line.find('$') + 1);
++      continue;
++    }
++
++    // Some programs mark the lines of enabled codes this way.
++    std::string_view content = line;
++    if (content.starts_with('*'))
++      content = StripWhitespace(content.substr(1));
++    // Comments at the end of a line
++    std::string_view code_part = content;
++    if (const size_t comment = code_part.find_first_of("#;"); comment != std::string_view::npos)
++      code_part = StripWhitespace(code_part.substr(0, comment));
++
++    if (const LineType line_type = GetLineType(code_part); line_type != LineType::Text)
++      AddCodeLine(&code, code_part, line_type);
++    else if (code.lines.empty() && !line.starts_with('*') && !line.starts_with('#'))
++      code.name = content;
++    else
++      code.notes.emplace_back(content);
++  }
++  finish_code();
++
++  return builder.Load();
++}
++
++std::optional<Cheats> ParseGct(std::string_view content, const std::string& name)
++{
++  constexpr std::string_view MAGIC{"\x00\xd0\xc0\xde\x00\xd0\xc0\xde", 8};
++  if (!content.starts_with(MAGIC))
++    return std::nullopt;
++
++  TextCode code{.name = name};
++  for (size_t i = MAGIC.size(); i + 8 <= content.size(); i += 8)
++  {
++    const u8* const data = reinterpret_cast<const u8*>(content.data() + i);
++    const u32 address = Common::swap32(data);
++    const u32 value = Common::swap32(data + 4);
++    // The end of the list
++    if (address == 0xf0000000 && value == 0)
++      break;
++    code.lines.push_back(fmt::format("{:08X} {:08X}", address, value));
++  }
++
++  IniBuilder builder;
++  builder.Add(std::move(code), CodeType::Gecko);
++  return builder.Load();
++}
++
++bool IsValidUTF8(std::string_view text)
++{
++  for (size_t i = 0; i < text.size(); ++i)
++  {
++    const u8 c = text[i];
++    const size_t extra = c < 0x80       ? 0 :
++                         (c >> 5) == 6  ? 1 :
++                         (c >> 4) == 14 ? 2 :
++                         (c >> 3) == 30 ? 3 :
++                                          4;
++    if (extra == 4 || i + extra >= text.size())
++      return false;
++    for (size_t j = 0; j < extra; ++j)
++    {
++      if ((static_cast<u8>(text[++i]) & 0xc0) != 0x80)
++        return false;
++    }
++  }
++  return true;
++}
++
++bool HaveSameCode(const ActionReplay::ARCode& a, const ActionReplay::ARCode& b)
++{
++  return a.ops == b.ops;
++}
++
++bool HaveSameCode(const Gecko::GeckoCode& a, const Gecko::GeckoCode& b)
++{
++  return a.codes == b.codes;
++}
++
++template <typename T>
++size_t MergeCodes(std::vector<T>* codes, std::vector<T> new_codes, ImportMode mode)
++{
++  std::vector<T> remaining;
++  if (mode == ImportMode::Replace)
++  {
++    remaining = std::move(*codes);
++    codes->clear();
++    std::erase_if(remaining, [](const T& code) { return code.user_defined; });
++    for (T& code : remaining)
++      code.enabled = code.favorite = false;
++  }
++
++  size_t added = 0;
++  for (T& code : new_codes)
++  {
++    const auto is_same_code = [&code](const T& other) { return HaveSameCode(code, other); };
++    if (std::ranges::any_of(*codes, is_same_code) || std::ranges::any_of(remaining, is_same_code))
++      continue;
++
++    // Codes are turned on by name, so two of them can't share one.
++    const std::string name = code.name;
++    const auto has_same_name = [&code](const T& other) { return code.name == other.name; };
++    for (int i = 2; std::ranges::any_of(*codes, has_same_name) ||
++                    std::ranges::any_of(remaining, has_same_name);
++         ++i)
++    {
++      code.name = fmt::format("{} ({})", name, i);
++    }
++
++    code.enabled = code.favorite = code.default_enabled = false;
++    code.user_defined = true;
++    codes->push_back(std::move(code));
++    ++added;
++  }
++
++  std::ranges::move(remaining, std::back_inserter(*codes));
++  return added;
++}
++
++std::string GetIniPath(const std::string& game_id)
++{
++  return File::GetUserPath(D_GAMESETTINGS_IDX) + game_id + ".ini";
++}
++
++std::string GetBackupDirectory()
++{
++  return GetDirectory() + BACKUP_DIR DIR_SEP;
++}
++
++bool SaveBackup(const std::string& game_id, const Cheats& cheats)
++{
++  const auto is_user_defined = [](const auto& code) { return code.user_defined; };
++  if (std::ranges::none_of(cheats.ar_codes, is_user_defined) &&
++      std::ranges::none_of(cheats.gecko_codes, is_user_defined))
++  {
++    return true;
++  }
++
++  const auto time = Common::LocalTime(std::time(nullptr));
++  if (!time)
++    return false;
++
++  Common::IniFile ini;
++  ActionReplay::SaveCodes(&ini, cheats.ar_codes);
++  Gecko::SaveCodes(ini, cheats.gecko_codes);
++  const std::string path =
++      fmt::format("{}{} {:%Y-%m-%d %H-%M-%S}.ini", GetBackupDirectory(), game_id, *time);
++  return File::CreateFullPath(path) && ini.Save(path);
++}
++}  // namespace
++
++std::string GetDirectory()
++{
++  std::string directory = File::GetUserPath(D_USER_IDX) + "Cheats" DIR_SEP;
++  File::CreateFullPath(directory);
++  return directory;
++}
++
++std::vector<std::string> GetFiles(const std::string& game_id)
++{
++  static constexpr std::array<std::string_view, 4> EXTENSIONS{".ini", ".txt", ".cht", ".gct"};
++  const std::string directory = GetDirectory();
++
++  std::vector<std::string> files = Common::DoFileSearch(directory, EXTENSIONS, true);
++  for (std::string& file : files)
++  {
++    // The search may use other separators.
++    std::ranges::replace(file, '\\', '/');
++    if (file.size() > directory.size())
++      file.erase(0, directory.size());
++  }
++
++  constexpr std::string_view BACKUPS = BACKUP_DIR "/";
++  std::erase_if(files, [&](const std::string& file) {
++    return file.starts_with(BACKUPS) && !file.starts_with(fmt::format("{}{} ", BACKUPS, game_id));
++  });
++  std::ranges::sort(files, {}, [&](const std::string& file) {
++    return std::pair{file.starts_with(BACKUPS), std::string_view{file}};
++  });
++  return files;
++}
++
++Cheats LoadForGame(const std::string& game_id, u16 revision)
++{
++  // User cheat codes that are installed via the UI are always stored in this file, and not in the
++  // others that SConfig::LoadLocalGameIni() uses.
++  Common::IniFile local_ini;
++  local_ini.Load(GetIniPath(game_id));
++  const Common::IniFile default_ini = SConfig::LoadDefaultGameIni(game_id, revision);
++  return {.ar_codes = ActionReplay::LoadCodes(default_ini, local_ini),
++          .gecko_codes = Gecko::LoadCodes(default_ini, local_ini)};
++}
++
++bool SaveForGame(const std::string& game_id, const Cheats& cheats)
++{
++  Common::IniFile local_ini;
++  local_ini.Load(GetIniPath(game_id));
++  ActionReplay::SaveCodes(&local_ini, cheats.ar_codes);
++  Gecko::SaveCodes(local_ini, cheats.gecko_codes);
++  return local_ini.Save(GetIniPath(game_id));
++}
++
++Cheats Parse(const std::string& content, CodeType default_type)
++{
++  std::string_view text = content;
++  if (text.starts_with("\xEF\xBB\xBF"))
++    text.remove_prefix(3);
++  const std::string utf8_text = IsValidUTF8(text) ? std::string(text) : CP1252ToUTF8(text);
++
++  std::vector<std::string> lines = SplitString(utf8_text, '\n');
++  for (std::string& line : lines)
++    line = std::string(StripWhitespace(line));
++
++  const bool is_cht = std::ranges::any_of(lines, [](const std::string& line) {
++    return line.starts_with("cheat") && line.find("_code") != std::string::npos &&
++           line.find('=') != std::string::npos;
++  });
++  return is_cht ? ParseCht(lines, default_type) : ParseText(lines, default_type);
++}
++
++Cheats Load(const std::string& path, CodeType default_type)
++{
++  std::string content;
++  if (File::GetSize(path) > MAX_FILE_SIZE || !File::ReadFileToString(path, content))
++    return {};
++
++  std::string name;
++  SplitPath(path, nullptr, &name, nullptr);
++  if (auto cheats = ParseGct(content, name))
++    return *std::move(cheats);
++
++  return Parse(content, default_type);
++}
++
++size_t Merge(Cheats* cheats, Cheats new_cheats, ImportMode mode)
++{
++  return MergeCodes(&cheats->ar_codes, std::move(new_cheats.ar_codes), mode) +
++         MergeCodes(&cheats->gecko_codes, std::move(new_cheats.gecko_codes), mode);
++}
++
++ImportResult Import(const std::string& path, const std::string& game_id, u16 revision,
++                    ImportMode mode, CodeType default_type)
++{
++  Cheats new_cheats = Load(path, default_type);
++  ImportResult result{.found = new_cheats.GetCount()};
++  if (game_id.empty() || result.found == 0)
++    return result;
++
++  Cheats cheats = LoadForGame(game_id, revision);
++  if (mode == ImportMode::Replace && !SaveBackup(game_id, cheats))
++    return result;
++
++  result.added = Merge(&cheats, std::move(new_cheats), mode);
++  result.success = SaveForGame(game_id, cheats);
++  return result;
++}
++}  // namespace CheatFile
+diff --git a/Source/Core/Core/CheatFile.h b/Source/Core/Core/CheatFile.h
+new file mode 100644
+index 0000000..96b083e
+--- /dev/null
++++ b/Source/Core/Core/CheatFile.h
+@@ -0,0 +1,71 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <cstddef>
++#include <string>
++#include <vector>
++
++#include "Common/CommonTypes.h"
++
++#include "Core/ActionReplay.h"
++#include "Core/GeckoCode.h"
++
++// Loads cheats from files in the formats that are commonly shared, and adds them to those of a
++// game.
++namespace CheatFile
++{
++struct Cheats
++{
++  std::vector<ActionReplay::ARCode> ar_codes;
++  std::vector<Gecko::GeckoCode> gecko_codes;
++
++  size_t GetCount() const { return ar_codes.size() + gecko_codes.size(); }
++};
++
++enum class CodeType
++{
++  ActionReplay,
++  Gecko,
++};
++
++enum class ImportMode
++{
++  // Keeps the cheats of the game
++  Append,
++  // Removes the ones the user has added, and turns off the ones that come with Dolphin
++  Replace,
++};
++
++struct ImportResult
++{
++  bool success = false;
++  // In the file
++  size_t found = 0;
++  // Without the ones that the game already had
++  size_t added = 0;
++};
++
++// Where the quick menu looks for files. It is created if needed.
++std::string GetDirectory();
++// Relative to the directory. Backups are only included if they belong to the game.
++std::vector<std::string> GetFiles(const std::string& game_id);
++
++Cheats LoadForGame(const std::string& game_id, u16 revision);
++bool SaveForGame(const std::string& game_id, const Cheats& cheats);
++
++// Reads INI files of Dolphin, text files in the style of WiiRD, RetroArch's CHT files and GCT
++// files. Text files don't always tell which type of code they contain. These get the default type.
++// All codes are turned off. Codes with placeholders are left out, as they can't work.
++Cheats Load(const std::string& path, CodeType default_type);
++Cheats Parse(const std::string& content, CodeType default_type);
++
++// Returns the number of added codes. Doesn't add those which are already there.
++size_t Merge(Cheats* cheats, Cheats new_cheats, ImportMode mode);
++
++// Changes and saves the cheats of a game. When replacing, the user's cheats are first saved to a
++// file in the backup directory, and nothing is changed if that fails.
++ImportResult Import(const std::string& path, const std::string& game_id, u16 revision,
++                    ImportMode mode, CodeType default_type);
++}  // namespace CheatFile
+diff --git a/Source/Core/Core/GeckoCode.cpp b/Source/Core/Core/GeckoCode.cpp
+index 79b8449..9df39ed 100644
+--- a/Source/Core/Core/GeckoCode.cpp
++++ b/Source/Core/Core/GeckoCode.cpp
+@@ -47,8 +47,44 @@ static Installation s_code_handler_installed = Installation::Uninstalled;
+ // the currently active codes
+ static std::vector<GeckoCode> s_active_codes;
+ static std::vector<GeckoCode> s_synced_codes;
++// Codes with a hook that the game has been running with
++static std::vector<GeckoCode> s_installed_hooks;
+ static std::mutex s_active_codes_lock;
+ 
++static bool HasHook(const GeckoCode& code)
++{
++  for (size_t i = 0; i < code.codes.size(); ++i)
++  {
++    const u32 data = code.codes[i].data;
++    // Without the bits for the base address and the highest bit of the address
++    switch ((code.codes[i].address >> 24) & 0xee)
++    {
++    case 0xc2:
++    case 0xc4:
++      return true;
++    // These are followed by lines of data.
++    case 0xc0:
++      i += data;
++      break;
++    case 0x06:
++      i += (size_t{data} + 7) / 8;
++      break;
++    case 0x08:
++      ++i;
++      break;
++    default:
++      break;
++    }
++  }
++  return false;
++}
++
++bool IsHookInstalled(const GeckoCode& code)
++{
++  std::lock_guard lk(s_active_codes_lock);
++  return std::ranges::contains(s_installed_hooks, code);
++}
++
+ size_t CountEnabledCodes()
+ {
+   if (!Config::AreCheatsEnabled())
+@@ -72,6 +108,11 @@ void SetActiveCodes(std::span<const GeckoCode> gcodes, const std::string& game_i
+     };
+     std::copy_if(gcodes.begin(), gcodes.end(), std::back_inserter(s_active_codes),
+                  should_be_activated);
++    for (const GeckoCode& code : s_installed_hooks)
++    {
++      if (!std::ranges::contains(s_active_codes, code))
++        s_active_codes.push_back(code);
++    }
+   }
+   s_active_codes.shrink_to_fit();
+ 
+@@ -189,6 +230,9 @@ static Installation InstallCodeHandlerLocked(const Core::CPUThreadGuard& guard)
+       PowerPC::MMU::HostWrite<u32>(guard, code.data, next_address + 4);
+       next_address += CODE_SIZE;
+     }
++
++    if (HasHook(active_code) && !std::ranges::contains(s_installed_hooks, active_code))
++      s_installed_hooks.push_back(active_code);
+   }
+ 
+   WARN_LOG_FMT(ACTIONREPLAY, "GeckoCodes: Using {} of {} bytes", next_address - start_address,
+@@ -230,6 +274,7 @@ void Shutdown()
+ {
+   std::lock_guard codes_lock(s_active_codes_lock);
+   s_active_codes.clear();
++  s_installed_hooks.clear();
+   s_code_handler_installed = Installation::Uninstalled;
+ }
+ 
+diff --git a/Source/Core/Core/GeckoCode.h b/Source/Core/Core/GeckoCode.h
+index 716bcf9..db26b7e 100644
+--- a/Source/Core/Core/GeckoCode.h
++++ b/Source/Core/Core/GeckoCode.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <cstddef>
+ #include <span>
+ #include <string>
+ #include <vector>
+@@ -36,6 +37,9 @@ public:
+   bool enabled = false;
+   bool default_enabled = false;
+   bool user_defined = false;
++  bool favorite = false;
++  // Among the codes of the game, before the user changed the order
++  size_t default_position = 0;
+ };
+ 
+ bool operator==(const GeckoCode& lhs, const GeckoCode& rhs);
+@@ -61,6 +65,9 @@ constexpr u32 HLE_TRAMPOLINE_ADDRESS = INSTALLER_END_ADDRESS - 4;
+ constexpr u32 MAGIC_GAMEID = 0xD01F1BAD;
+ 
+ size_t CountEnabledCodes();
++// Whether the code makes the game jump into the list of codes and has been installed. Such codes
++// stay active until the game is closed, because it could crash if they were taken out of the list.
++bool IsHookInstalled(const GeckoCode& code);
+ void SetActiveCodes(std::span<const GeckoCode> gcodes, const std::string& game_id, u16 revision);
+ void SetSyncedCodesAsActive();
+ void UpdateSyncedCodes(std::span<const GeckoCode> gcodes);
+diff --git a/Source/Core/Core/GeckoCodeConfig.cpp b/Source/Core/Core/GeckoCodeConfig.cpp
+index 83243c8..e5ecef8 100644
+--- a/Source/Core/Core/GeckoCodeConfig.cpp
++++ b/Source/Core/Core/GeckoCodeConfig.cpp
+@@ -197,6 +197,8 @@ std::vector<GeckoCode> LoadCodes(const Common::IniFile& globalIni, const Common:
+     }
+   }
+ 
++  ReadOrderAndFavorites(localIni, "Gecko", &gcodes);
++
+   return gcodes;
+ }
+ 
+@@ -248,6 +250,7 @@ void SaveCodes(Common::IniFile& inifile, std::span<const GeckoCode> gcodes)
+   inifile.SetLines("Gecko", lines);
+   inifile.SetLines("Gecko_Enabled", enabled_lines);
+   inifile.SetLines("Gecko_Disabled", disabled_lines);
++  WriteOrderAndFavorites(&inifile, "Gecko", gcodes);
+ }
+ 
+ std::optional<GeckoCode::Code> DeserializeLine(const std::string& line)
+diff --git a/Source/Core/DolphinQt/CMakeLists.txt b/Source/Core/DolphinQt/CMakeLists.txt
+index 51db3e8..99c6cf6 100644
+--- a/Source/Core/DolphinQt/CMakeLists.txt
++++ b/Source/Core/DolphinQt/CMakeLists.txt
+@@ -132,6 +132,8 @@ add_executable(dolphin-emu
+   Config/HardcoreWarningWidget.h
+   Config/InfoWidget.cpp
+   Config/InfoWidget.h
++  Config/LoadCheatFile.cpp
++  Config/LoadCheatFile.h
+   Config/LogConfigWidget.cpp
+   Config/LogConfigWidget.h
+   Config/LogWidget.cpp
+diff --git a/Source/Core/DolphinQt/Config/ARCodeWidget.cpp b/Source/Core/DolphinQt/Config/ARCodeWidget.cpp
+index 12be807..e00f36e 100644
+--- a/Source/Core/DolphinQt/Config/ARCodeWidget.cpp
++++ b/Source/Core/DolphinQt/Config/ARCodeWidget.cpp
+@@ -25,15 +25,16 @@
+ 
+ #include "Core/AchievementManager.h"
+ #include "Core/ActionReplay.h"
++#include "Core/CheatFile.h"
+ #include "Core/ConfigManager.h"
++#include "Core/GeckoCode.h"
+ 
+ #include "DolphinQt/Config/CheatCodeEditor.h"
+ #include "DolphinQt/Config/CheatWarningWidget.h"
+ #include "DolphinQt/Config/HardcoreWarningWidget.h"
++#include "DolphinQt/Config/LoadCheatFile.h"
+ #include "DolphinQt/QtUtils/NonDefaultQPushButton.h"
+-#ifdef USE_RETRO_ACHIEVEMENTS
+ #include "DolphinQt/Settings.h"
+-#endif  // USE_RETRO_ACHIEVEMENTS
+ 
+ ARCodeWidget::ARCodeWidget(std::string game_id, u16 game_revision, bool restart_required)
+     : m_game_id(std::move(game_id)), m_game_revision(game_revision),
+@@ -74,6 +75,10 @@ void ARCodeWidget::CreateWidgets()
+   m_code_edit = new NonDefaultQPushButton(tr("&Edit Code..."));
+   m_code_remove = new NonDefaultQPushButton(tr("&Remove Code"));
+   m_code_toggle_all = new NonDefaultQPushButton(tr("Disable All"));
++  m_favorite = new NonDefaultQPushButton(tr("Add to &Favorites"));
++  m_favorite->setToolTip(tr("Favorites are kept at the top of this list and of the quick menu.\n"
++                            "Drag codes to change their order."));
++  m_load_file = new NonDefaultQPushButton(tr("&Load Cheat File..."));
+ 
+   m_cheat_code_editor = new CheatCodeEditor(this);
+ 
+@@ -94,6 +99,11 @@ void ARCodeWidget::CreateWidgets()
+ #endif  // USE_RETRO_ACHIEVEMENTS
+   layout->addWidget(m_code_list);
+   layout->addLayout(button_layout);
++
++  auto* const second_button_layout = new QHBoxLayout;
++  second_button_layout->addWidget(m_favorite);
++  second_button_layout->addWidget(m_load_file);
++  layout->addLayout(second_button_layout);
+ }
+ 
+ void ARCodeWidget::ConnectWidgets()
+@@ -117,6 +127,10 @@ void ARCodeWidget::ConnectWidgets()
+   connect(m_code_edit, &QPushButton::clicked, this, &ARCodeWidget::OnCodeEditClicked);
+   connect(m_code_remove, &QPushButton::clicked, this, &ARCodeWidget::OnCodeRemoveClicked);
+   connect(m_code_toggle_all, &QPushButton::clicked, this, &ARCodeWidget::OnCodeToggleAllClicked);
++  connect(m_favorite, &QPushButton::clicked, this, &ARCodeWidget::ToggleFavorite);
++  connect(m_load_file, &QPushButton::clicked, this, &ARCodeWidget::LoadCheatFile);
++  connect(&Settings::Instance(), &Settings::CheatListChanged, this,
++          &ARCodeWidget::OnCheatListChanged);
+ }
+ 
+ void ARCodeWidget::OnItemChanged(QListWidgetItem* item)
+@@ -134,6 +148,15 @@ void ARCodeWidget::OnContextMenuRequested()
+ {
+   QMenu menu;
+ 
++  if (const int row = m_code_list->currentRow(); row >= 0)
++  {
++    menu.addAction(m_ar_codes[row].favorite ? tr("Remove from Favorites") : tr("Add to Favorites"),
++                   this, &ARCodeWidget::ToggleFavorite);
++    menu.addAction(tr("Move Up"), this, [this] { MoveSelected(-1); });
++    menu.addAction(tr("Move Down"), this, [this] { MoveSelected(1); });
++    menu.addSeparator();
++  }
++
+   menu.addAction(tr("Sort Alphabetically"), this, &ARCodeWidget::SortAlphabetically);
+   menu.addAction(tr("Show Enabled Codes First"), this, &ARCodeWidget::SortEnabledCodesFirst);
+   menu.addAction(tr("Show Disabled Codes First"), this, &ARCodeWidget::SortDisabledCodesFirst);
+@@ -161,6 +184,67 @@ void ARCodeWidget::SortDisabledCodesFirst()
+   SaveCodes();
+ }
+ 
++void ARCodeWidget::ToggleFavorite()
++{
++  const int row = m_code_list->currentRow();
++  if (row < 0)
++    return;
++
++  // It becomes the last favorite, or the first of the others.
++  auto code = std::move(m_ar_codes[row]);
++  m_ar_codes.erase(m_ar_codes.begin() + row);
++  code.favorite = !code.favorite;
++  const auto it = std::ranges::find_if_not(m_ar_codes, &ActionReplay::ARCode::favorite);
++  const int new_row = static_cast<int>(it - m_ar_codes.begin());
++  m_ar_codes.insert(it, std::move(code));
++
++  UpdateList();
++  SaveCodes();
++  m_code_list->setCurrentRow(new_row);
++}
++
++void ARCodeWidget::MoveSelected(int direction)
++{
++  const int row = m_code_list->currentRow();
++  const int new_row = row + direction;
++  if (row < 0 || new_row < 0 || new_row >= static_cast<int>(m_ar_codes.size()) ||
++      m_ar_codes[row].favorite != m_ar_codes[new_row].favorite)
++  {
++    return;
++  }
++
++  std::swap(m_ar_codes[row], m_ar_codes[new_row]);
++  UpdateList();
++  SaveCodes();
++  m_code_list->setCurrentRow(new_row);
++}
++
++void ARCodeWidget::LoadCheatFile()
++{
++  if (!ShowLoadCheatFileDialog(this, m_game_id, m_game_revision, CheatFile::CodeType::ActionReplay))
++  {
++    return;
++  }
++
++  if (!m_restart_required)
++  {
++    const CheatFile::Cheats cheats = CheatFile::LoadForGame(m_game_id, m_game_revision);
++    ActionReplay::ApplyCodes(cheats.ar_codes, m_game_id, m_game_revision);
++    Gecko::SetActiveCodes(cheats.gecko_codes, m_game_id, m_game_revision);
++  }
++  emit Settings::Instance().CheatListChanged();
++}
++
++void ARCodeWidget::OnCheatListChanged()
++{
++  if (m_is_saving)
++    return;
++
++  // The editor may be changing one of the codes that are about to be replaced.
++  m_cheat_code_editor->reject();
++  LoadCodes();
++}
++
+ bool ARCodeWidget::IsEveryCodeEnabled()
+ {
+   return std::ranges::all_of(m_ar_codes, &ActionReplay::ARCode::enabled);
+@@ -191,6 +275,7 @@ void ARCodeWidget::OnListReordered()
+ 
+   m_ar_codes = std::move(codes);
+ 
++  UpdateList();
+   SaveCodes();
+ }
+ 
+@@ -201,10 +286,15 @@ void ARCodeWidget::OnSelectionChanged()
+ 
+   m_code_edit->setDisabled(empty);
+   m_code_remove->setDisabled(empty);
++  m_favorite->setDisabled(empty);
+ 
+   if (empty)
+     return;
+ 
++  m_favorite->setText(m_ar_codes[m_code_list->currentRow()].favorite ?
++                          tr("Remove from &Favorites") :
++                          tr("Add to &Favorites"));
++
+   const QListWidgetItem* const selected = items[0];
+ 
+   const bool user_defined = m_ar_codes[m_code_list->row(selected)].user_defined;
+@@ -215,7 +305,10 @@ void ARCodeWidget::OnSelectionChanged()
+ 
+ void ARCodeWidget::UpdateList()
+ {
++  std::ranges::stable_partition(m_ar_codes, std::identity{}, &ActionReplay::ARCode::favorite);
++
+   m_code_list->clear();
++  m_favorite->setEnabled(false);
+ 
+   for (size_t i = 0; i < m_ar_codes.size(); i++)
+   {
+@@ -228,6 +321,8 @@ void ARCodeWidget::UpdateList()
+                    Qt::ItemIsDragEnabled);
+     item->setCheckState(ar.enabled ? Qt::Checked : Qt::Unchecked);
+     item->setData(Qt::UserRole, static_cast<int>(i));
++    if (ar.favorite)
++      item->setText(QStringLiteral("\u2605 %1").arg(item->text()));
+ 
+ #ifdef USE_RETRO_ACHIEVEMENTS
+     const AchievementManager& achievement_manager = AchievementManager::GetInstance();
+@@ -268,6 +363,7 @@ void ARCodeWidget::LoadCodes()
+ 
+   m_code_list->setEnabled(!m_game_id.empty());
+   m_code_add->setEnabled(!m_game_id.empty());
++  m_load_file->setEnabled(!m_game_id.empty());
+   m_code_edit->setEnabled(false);
+   m_code_remove->setEnabled(false);
+ 
+@@ -286,6 +382,10 @@ void ARCodeWidget::SaveCodes()
+   game_ini_local.Load(ini_path);
+   ActionReplay::SaveCodes(&game_ini_local, m_ar_codes);
+   game_ini_local.Save(ini_path);
++
++  m_is_saving = true;
++  emit Settings::Instance().CheatListChanged();
++  m_is_saving = false;
+ }
+ 
+ void ARCodeWidget::AddCode(ActionReplay::ARCode code)
+diff --git a/Source/Core/DolphinQt/Config/ARCodeWidget.h b/Source/Core/DolphinQt/Config/ARCodeWidget.h
+index b3be4b9..2e311d6 100644
+--- a/Source/Core/DolphinQt/Config/ARCodeWidget.h
++++ b/Source/Core/DolphinQt/Config/ARCodeWidget.h
+@@ -54,6 +54,11 @@ private:
+   void SortAlphabetically();
+   void SortEnabledCodesFirst();
+   void SortDisabledCodesFirst();
++  void ToggleFavorite();
++  void MoveSelected(int direction);
++  void LoadCheatFile();
++  // Loads the codes again after something else has changed them.
++  void OnCheatListChanged();
+   void UpdateToggleButton();
+ 
+   void OnCodeAddClicked();
+@@ -77,9 +82,12 @@ private:
+   QPushButton* m_code_edit;
+   QPushButton* m_code_remove;
+   QPushButton* m_code_toggle_all;
++  QPushButton* m_favorite;
++  QPushButton* m_load_file;
+ 
+   CheatCodeEditor* m_cheat_code_editor;
+ 
+   std::vector<ActionReplay::ARCode> m_ar_codes;
+   bool m_restart_required;
++  bool m_is_saving = false;
+ };
+diff --git a/Source/Core/DolphinQt/Config/GeckoCodeWidget.cpp b/Source/Core/DolphinQt/Config/GeckoCodeWidget.cpp
+index 8a9da96..df3e73a 100644
+--- a/Source/Core/DolphinQt/Config/GeckoCodeWidget.cpp
++++ b/Source/Core/DolphinQt/Config/GeckoCodeWidget.cpp
+@@ -28,6 +28,8 @@
+ #include "Common/IniFile.h"
+ 
+ #include "Core/AchievementManager.h"
++#include "Core/ActionReplay.h"
++#include "Core/CheatFile.h"
+ #include "Core/ConfigManager.h"
+ #include "Core/GeckoCode.h"
+ #include "Core/GeckoCodeConfig.h"
+@@ -35,13 +37,12 @@
+ #include "DolphinQt/Config/CheatCodeEditor.h"
+ #include "DolphinQt/Config/CheatWarningWidget.h"
+ #include "DolphinQt/Config/HardcoreWarningWidget.h"
++#include "DolphinQt/Config/LoadCheatFile.h"
+ #include "DolphinQt/QtUtils/ModalMessageBox.h"
+ #include "DolphinQt/QtUtils/NonDefaultQPushButton.h"
+ #include "DolphinQt/QtUtils/QtUtils.h"
+ #include "DolphinQt/QtUtils/WrapInScrollArea.h"
+-#ifdef USE_RETRO_ACHIEVEMENTS
+ #include "DolphinQt/Settings.h"
+-#endif  // USE_RETRO_ACHIEVEMENTS
+ 
+ GeckoCodeWidget::GeckoCodeWidget(std::string game_id, std::string gametdb_id, u16 game_revision,
+                                  bool restart_required)
+@@ -110,6 +111,10 @@ void GeckoCodeWidget::CreateWidgets()
+   m_remove_code = new NonDefaultQPushButton(tr("&Remove Code"));
+   m_download_codes = new NonDefaultQPushButton(tr("Download Codes"));
+   m_toggle_all_codes = new NonDefaultQPushButton(tr("Disable All"));
++  m_favorite = new NonDefaultQPushButton(tr("Add to &Favorites"));
++  m_favorite->setToolTip(tr("Favorites are kept at the top of this list and of the quick menu.\n"
++                            "Drag codes to change their order."));
++  m_load_file = new NonDefaultQPushButton(tr("&Load Cheat File..."));
+ 
+   m_cheat_code_editor = new CheatCodeEditor(this);
+ 
+@@ -150,6 +155,11 @@ void GeckoCodeWidget::CreateWidgets()
+   btn_layout->addWidget(m_toggle_all_codes);
+ 
+   layout->addLayout(btn_layout);
++
++  auto* const second_button_layout = new QHBoxLayout;
++  second_button_layout->addWidget(m_favorite);
++  second_button_layout->addWidget(m_load_file);
++  layout->addLayout(second_button_layout);
+ }
+ 
+ void GeckoCodeWidget::ConnectWidgets()
+@@ -167,6 +177,10 @@ void GeckoCodeWidget::ConnectWidgets()
+   connect(m_edit_code, &QPushButton::clicked, this, &GeckoCodeWidget::EditCode);
+   connect(m_download_codes, &QPushButton::clicked, this, &GeckoCodeWidget::DownloadCodes);
+   connect(m_toggle_all_codes, &QPushButton::clicked, this, &GeckoCodeWidget::ToggleAllCodes);
++  connect(m_favorite, &QPushButton::clicked, this, &GeckoCodeWidget::ToggleFavorite);
++  connect(m_load_file, &QPushButton::clicked, this, &GeckoCodeWidget::LoadCheatFile);
++  connect(&Settings::Instance(), &Settings::CheatListChanged, this,
++          &GeckoCodeWidget::OnCheatListChanged);
+   connect(m_warning, &CheatWarningWidget::OpenCheatEnableSettings, this,
+           &GeckoCodeWidget::OpenGeneralSettings);
+ #ifdef USE_RETRO_ACHIEVEMENTS
+@@ -184,6 +198,7 @@ void GeckoCodeWidget::OnSelectionChanged()
+ 
+   m_edit_code->setDisabled(empty);
+   m_remove_code->setDisabled(empty);
++  m_favorite->setDisabled(empty);
+ 
+   if (empty)
+     return;
+@@ -194,6 +209,7 @@ void GeckoCodeWidget::OnSelectionChanged()
+ 
+   const auto& code = m_gecko_codes[index];
+ 
++  m_favorite->setText(code.favorite ? tr("Remove from &Favorites") : tr("Add to &Favorites"));
+   m_name_label->setText(QString::fromStdString(code.name));
+   m_creator_label->setText(QString::fromStdString(code.creator));
+ 
+@@ -289,6 +305,7 @@ void GeckoCodeWidget::LoadCodes()
+   m_code_view->setEnabled(!m_game_id.empty());
+ 
+   m_add_code->setEnabled(!m_game_id.empty());
++  m_load_file->setEnabled(!m_game_id.empty());
+   m_edit_code->setEnabled(false);
+   m_remove_code->setEnabled(false);
+   m_download_codes->setEnabled(!m_game_id.empty());
+@@ -308,12 +325,26 @@ void GeckoCodeWidget::SaveCodes()
+   game_ini_local.Load(ini_path);
+   Gecko::SaveCodes(game_ini_local, m_gecko_codes);
+   game_ini_local.Save(ini_path);
++
++  m_is_saving = true;
++  emit Settings::Instance().CheatListChanged();
++  m_is_saving = false;
+ }
+ 
+ void GeckoCodeWidget::OnContextMenuRequested()
+ {
+   QMenu menu;
+ 
++  if (const int row = m_code_list->currentRow(); row >= 0)
++  {
++    menu.addAction(m_gecko_codes[row].favorite ? tr("Remove from Favorites") :
++                                                 tr("Add to Favorites"),
++                   this, &GeckoCodeWidget::ToggleFavorite);
++    menu.addAction(tr("Move Up"), this, [this] { MoveSelected(-1); });
++    menu.addAction(tr("Move Down"), this, [this] { MoveSelected(1); });
++    menu.addSeparator();
++  }
++
+   menu.addAction(tr("Sort Alphabetically"), this, &GeckoCodeWidget::SortAlphabetically);
+   menu.addAction(tr("Show Enabled Codes First"), this, &GeckoCodeWidget::SortEnabledCodesFirst);
+   menu.addAction(tr("Show Disabled Codes First"), this, &GeckoCodeWidget::SortDisabledCodesFirst);
+@@ -341,6 +372,67 @@ void GeckoCodeWidget::SortDisabledCodesFirst()
+   SaveCodes();
+ }
+ 
++void GeckoCodeWidget::ToggleFavorite()
++{
++  const int row = m_code_list->currentRow();
++  if (row < 0)
++    return;
++
++  // It becomes the last favorite, or the first of the others.
++  auto code = std::move(m_gecko_codes[row]);
++  m_gecko_codes.erase(m_gecko_codes.begin() + row);
++  code.favorite = !code.favorite;
++  const auto it = std::ranges::find_if_not(m_gecko_codes, &Gecko::GeckoCode::favorite);
++  const int new_row = static_cast<int>(it - m_gecko_codes.begin());
++  m_gecko_codes.insert(it, std::move(code));
++
++  UpdateList();
++  SaveCodes();
++  m_code_list->setCurrentRow(new_row);
++}
++
++void GeckoCodeWidget::MoveSelected(int direction)
++{
++  const int row = m_code_list->currentRow();
++  const int new_row = row + direction;
++  if (row < 0 || new_row < 0 || new_row >= static_cast<int>(m_gecko_codes.size()) ||
++      m_gecko_codes[row].favorite != m_gecko_codes[new_row].favorite)
++  {
++    return;
++  }
++
++  std::swap(m_gecko_codes[row], m_gecko_codes[new_row]);
++  UpdateList();
++  SaveCodes();
++  m_code_list->setCurrentRow(new_row);
++}
++
++void GeckoCodeWidget::LoadCheatFile()
++{
++  if (!ShowLoadCheatFileDialog(this, m_game_id, m_game_revision, CheatFile::CodeType::Gecko))
++  {
++    return;
++  }
++
++  if (!m_restart_required)
++  {
++    const CheatFile::Cheats cheats = CheatFile::LoadForGame(m_game_id, m_game_revision);
++    ActionReplay::ApplyCodes(cheats.ar_codes, m_game_id, m_game_revision);
++    Gecko::SetActiveCodes(cheats.gecko_codes, m_game_id, m_game_revision);
++  }
++  emit Settings::Instance().CheatListChanged();
++}
++
++void GeckoCodeWidget::OnCheatListChanged()
++{
++  if (m_is_saving)
++    return;
++
++  // The editor may be changing one of the codes that are about to be replaced.
++  m_cheat_code_editor->reject();
++  LoadCodes();
++}
++
+ bool GeckoCodeWidget::IsEveryCodeEnabled()
+ {
+   return std::ranges::all_of(m_gecko_codes, &Gecko::GeckoCode::enabled);
+@@ -377,7 +469,10 @@ void GeckoCodeWidget::OnListReordered()
+ 
+ void GeckoCodeWidget::UpdateList()
+ {
++  std::ranges::stable_partition(m_gecko_codes, std::identity{}, &Gecko::GeckoCode::favorite);
++
+   m_code_list->clear();
++  m_favorite->setEnabled(false);
+ 
+   for (size_t i = 0; i < m_gecko_codes.size(); i++)
+   {
+@@ -391,6 +486,8 @@ void GeckoCodeWidget::UpdateList()
+                    Qt::ItemIsDragEnabled);
+     item->setCheckState(code.enabled ? Qt::Checked : Qt::Unchecked);
+     item->setData(Qt::UserRole, static_cast<int>(i));
++    if (code.favorite)
++      item->setText(QStringLiteral("\u2605 %1").arg(item->text()));
+ 
+ #ifdef USE_RETRO_ACHIEVEMENTS
+     const AchievementManager& achievement_manager = AchievementManager::GetInstance();
+diff --git a/Source/Core/DolphinQt/Config/GeckoCodeWidget.h b/Source/Core/DolphinQt/Config/GeckoCodeWidget.h
+index 0ab51b8..065c9c6 100644
+--- a/Source/Core/DolphinQt/Config/GeckoCodeWidget.h
++++ b/Source/Core/DolphinQt/Config/GeckoCodeWidget.h
+@@ -61,6 +61,11 @@ private:
+   void SortAlphabetically();
+   void SortEnabledCodesFirst();
+   void SortDisabledCodesFirst();
++  void ToggleFavorite();
++  void MoveSelected(int direction);
++  void LoadCheatFile();
++  // Loads the codes again after something else has changed them.
++  void OnCheatListChanged();
+   void UpdateToggleButton();
+ 
+   bool IsEveryCodeEnabled();
+@@ -83,7 +88,10 @@ private:
+   QPushButton* m_remove_code;
+   QPushButton* m_download_codes;
+   QPushButton* m_toggle_all_codes;
++  QPushButton* m_favorite;
++  QPushButton* m_load_file;
+   CheatCodeEditor* m_cheat_code_editor;
+   std::vector<Gecko::GeckoCode> m_gecko_codes;
+   bool m_restart_required;
++  bool m_is_saving = false;
+ };
+diff --git a/Source/Core/DolphinQt/Config/LoadCheatFile.cpp b/Source/Core/DolphinQt/Config/LoadCheatFile.cpp
+new file mode 100644
+index 0000000..c66ac9e
+--- /dev/null
++++ b/Source/Core/DolphinQt/Config/LoadCheatFile.cpp
+@@ -0,0 +1,63 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "DolphinQt/Config/LoadCheatFile.h"
++
++#include <QObject>
++#include <QPushButton>
++#include <QString>
++
++#include "DolphinQt/QtUtils/DolphinFileDialog.h"
++#include "DolphinQt/QtUtils/ModalMessageBox.h"
++
++bool ShowLoadCheatFileDialog(QWidget* parent, const std::string& game_id, u16 game_revision,
++                             CheatFile::CodeType default_type)
++{
++  const QString path = DolphinFileDialog::getOpenFileName(
++      parent, QObject::tr("Load Cheat File"), QString::fromStdString(CheatFile::GetDirectory()),
++      QObject::tr("Cheat files (*.ini *.txt *.cht *.gct);;All Files (*)"));
++  if (path.isEmpty())
++    return false;
++
++  const size_t count = CheatFile::Load(path.toStdString(), default_type).GetCount();
++  if (count == 0)
++  {
++    ModalMessageBox::critical(parent, QObject::tr("Error"),
++                              QObject::tr("This file has no cheats that can be used."));
++    return false;
++  }
++
++  ModalMessageBox box(parent);
++  box.setIcon(QMessageBox::Question);
++  box.setWindowTitle(QObject::tr("Load Cheat File"));
++  box.setText(QObject::tr("Cheats in this file: %1. Do you want to add them to the cheats of this "
++                          "game, or replace the cheats of this game?")
++                  .arg(count));
++  box.setInformativeText(QObject::tr(
++      "Replacing removes both the AR and the Gecko codes that you have added, and turns "
++      "off the ones that come with Dolphin. A copy of your codes is kept in the Backup "
++      "folder inside the Cheats folder."));
++  const auto* const append = box.addButton(QObject::tr("Add"), QMessageBox::AcceptRole);
++  const auto* const replace = box.addButton(QObject::tr("Replace"), QMessageBox::DestructiveRole);
++  box.addButton(QMessageBox::Cancel);
++  box.exec();
++  if (box.clickedButton() != append && box.clickedButton() != replace)
++    return false;
++
++  const auto mode = box.clickedButton() == replace ? CheatFile::ImportMode::Replace :
++                                                     CheatFile::ImportMode::Append;
++  const auto result =
++      CheatFile::Import(path.toStdString(), game_id, game_revision, mode, default_type);
++  if (!result.success)
++  {
++    ModalMessageBox::critical(parent, QObject::tr("Error"),
++                              QObject::tr("The cheats could not be saved."));
++    return false;
++  }
++
++  ModalMessageBox::information(
++      parent, QObject::tr("Load Cheat File"),
++      QObject::tr("Cheats added: %1. They are turned off until you select them.")
++          .arg(result.added));
++  return true;
++}
+diff --git a/Source/Core/DolphinQt/Config/LoadCheatFile.h b/Source/Core/DolphinQt/Config/LoadCheatFile.h
+new file mode 100644
+index 0000000..245f043
+--- /dev/null
++++ b/Source/Core/DolphinQt/Config/LoadCheatFile.h
+@@ -0,0 +1,17 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <string>
++
++#include "Common/CommonTypes.h"
++
++#include "Core/CheatFile.h"
++
++class QWidget;
++
++// Lets the user choose a file, and whether its cheats are added to those of the game or replace
++// them. Returns whether the saved cheats of the game were changed.
++bool ShowLoadCheatFileDialog(QWidget* parent, const std::string& game_id, u16 game_revision,
++                             CheatFile::CodeType default_type);
+diff --git a/Source/Core/DolphinQt/HotkeyScheduler.cpp b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+index 6758d17..ad3d6ae 100644
+--- a/Source/Core/DolphinQt/HotkeyScheduler.cpp
++++ b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+@@ -212,8 +212,10 @@ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+   // This has to be read before the state, because the host thread changes them the other way round.
+   const QuickMenuRequest request = s_quick_menu_request;
+   const Core::State state = Core::GetState(system);
+-  if (state != Core::State::Running && state != Core::State::Paused)
+-    QuickMenu::OnGameStopped();
++
++  // Windows that show the cheats have to load them again, or they would undo the changes.
++  if (QuickMenu::TakeCheatListChanged())
++    emit Settings::Instance().CheatListChanged();
+ 
+   // The game was resumed or stopped by something else.
+   if (QuickMenu::IsOpen() && state != Core::State::Paused)
+diff --git a/Source/Core/DolphinQt/RenderWidget.cpp b/Source/Core/DolphinQt/RenderWidget.cpp
+index a9b43ef..5a0b99d 100644
+--- a/Source/Core/DolphinQt/RenderWidget.cpp
++++ b/Source/Core/DolphinQt/RenderWidget.cpp
+@@ -620,6 +620,12 @@ void RenderWidget::PassEventToQuickMenu(const QEvent* event)
+   case Qt::Key_Backspace:
+     QuickMenu::SetKeyHeld(QuickMenu::BUTTON_BACK, is_down);
+     break;
++  case Qt::Key_X:
++    QuickMenu::SetKeyHeld(QuickMenu::BUTTON_FAVORITE, is_down);
++    break;
++  case Qt::Key_Y:
++    QuickMenu::SetKeyHeld(QuickMenu::BUTTON_MOVE, is_down);
++    break;
+   default:
+     break;
+   }
+diff --git a/Source/Core/DolphinQt/Settings.h b/Source/Core/DolphinQt/Settings.h
+index 501cb73..20b00e4 100644
+--- a/Source/Core/DolphinQt/Settings.h
++++ b/Source/Core/DolphinQt/Settings.h
+@@ -210,6 +210,8 @@ signals:
+   void ToolBarVisibilityChanged(bool visible);
+   void WidgetLockChanged(bool locked);
+   void EnableCheatsChanged(bool enabled);
++  // The saved cheats of a game were changed somewhere other than in the receiving widget.
++  void CheatListChanged();
+   void WatchVisibilityChanged(bool visible);
+   void BreakpointsVisibilityChanged(bool visible);
+   void CodeVisibilityChanged(bool visible);
+diff --git a/Source/Core/VideoCommon/QuickMenu.cpp b/Source/Core/VideoCommon/QuickMenu.cpp
+index c0126ba..f27fdd2 100644
+--- a/Source/Core/VideoCommon/QuickMenu.cpp
++++ b/Source/Core/VideoCommon/QuickMenu.cpp
+@@ -11,7 +11,7 @@
+ #include <functional>
+ #include <memory>
+ #include <mutex>
+-#include <set>
++#include <numbers>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -21,20 +21,17 @@
+ 
+ #include "AudioCommon/AudioCommon.h"
+ 
+-#include "Common/CommonPaths.h"
+ #include "Common/Config/Config.h"
+-#include "Common/FileUtil.h"
+-#include "Common/IniFile.h"
+ 
+ #include "Core/AchievementManager.h"
+ #include "Core/ActionReplay.h"
++#include "Core/CheatFile.h"
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Config/WiimoteSettings.h"
+ #include "Core/ConfigManager.h"
+ #include "Core/Core.h"
+ #include "Core/GeckoCode.h"
+-#include "Core/GeckoCodeConfig.h"
+ #include "Core/HW/GCPad.h"
+ #include "Core/HW/GCPadEmu.h"
+ #include "Core/HW/SI/SI.h"
+@@ -77,6 +74,8 @@ enum class Page
+   Graphics,
+   Sound,
+   Cheats,
++  CheatFiles,
++  CheatFileMode,
+ };
+ 
+ // Longer pages scroll.
+@@ -93,6 +92,7 @@ struct Row
+   std::function<bool()> enabled = {};
+   // Asks for a second press before confirming
+   bool ask_first = false;
++  bool favorite = false;
+ };
+ 
+ // What the video thread draws
+@@ -102,6 +102,7 @@ struct RowView
+   std::string value;
+   bool enabled = true;
+   bool can_change = false;
++  bool favorite = false;
+ };
+ 
+ struct View
+@@ -120,6 +121,15 @@ struct View
+   State::SlotPreview slot;
+ };
+ 
++// The cheats are shown in blocks: first the favorites, then the others. Within both, the Action
++// Replay codes come first, because the two types are kept in separate lists.
++struct CheatRow
++{
++  bool is_gecko;
++  size_t index;
++  bool favorite;
++};
++
+ std::atomic<bool> s_open = false;
+ std::atomic<bool> s_game_input_blocked = false;
+ std::atomic<bool> s_redraw_pending = false;
+@@ -142,11 +152,15 @@ Clock::time_point s_next_repeat;
+ u32 s_slot = 0;
+ State::SlotPreview s_slot_preview;
+ Clock::time_point s_next_slot_refresh;
+-std::vector<ActionReplay::ARCode> s_ar_codes;
+-std::vector<Gecko::GeckoCode> s_gecko_codes;
++CheatFile::Cheats s_cheats;
++std::vector<CheatRow> s_cheat_rows;
+ bool s_cheats_changed = false;
+-// The Gecko codes with a hook that the game has been running with. See HasHook.
+-std::set<std::string> s_running_hooks;
++bool s_cheats_need_refresh = false;
++bool s_is_moving = false;
++bool s_move_changed = false;
++std::string s_cheat_file;
++// Shown in place of the hint until the next press
++std::string s_notice;
+ 
+ // These are only used by the video thread.
+ std::shared_ptr<const State::Screenshot> s_picture;
+@@ -370,70 +384,17 @@ std::vector<Row> CreateSoundPage()
+   return rows;
+ }
+ 
+-// Codes of these types make the game jump into the list of codes. If one was taken out of the list
+-// while the game is running, the game would still jump there and could crash.
+-bool HasHook(const Gecko::GeckoCode& code)
++template <typename Function>
++decltype(auto) VisitCheats(bool is_gecko, Function&& function)
+ {
+-  for (size_t i = 0; i < code.codes.size(); ++i)
+-  {
+-    const auto& [address, data, original_line] = code.codes[i];
+-    // Without the bits for the base address and the highest bit of the address
+-    switch ((address >> 24) & 0xee)
+-    {
+-    case 0xc2:
+-    case 0xc4:
+-      return true;
+-    // These are followed by lines of data.
+-    case 0xc0:
+-      i += data;
+-      break;
+-    case 0x06:
+-      i += (size_t{data} + 7) / 8;
+-      break;
+-    case 0x08:
+-      ++i;
+-      break;
+-    default:
+-      break;
+-    }
+-  }
+-  return false;
+-}
+-
+-std::string GetCheatsPath()
+-{
+-  return File::GetUserPath(D_GAMESETTINGS_IDX) + SConfig::GetInstance().GetGameID() + ".ini";
+-}
+-
+-// Loads and saves the same way as the cheats manager, which reads the file again when the game is
+-// resumed.
+-void LoadCheats()
+-{
+-  Common::IniFile local_ini;
+-  local_ini.Load(GetCheatsPath());
+-  const Common::IniFile default_ini = SConfig::GetInstance().LoadDefaultGameIni();
+-  s_ar_codes = ActionReplay::LoadCodes(default_ini, local_ini);
+-  s_gecko_codes = Gecko::LoadCodes(default_ini, local_ini);
+-
+-  // The game doesn't run with these yet.
+-  if (s_cheats_changed)
+-    return;
+-
+-  for (const Gecko::GeckoCode& code : s_gecko_codes)
+-  {
+-    if (code.enabled && HasHook(code))
+-      s_running_hooks.insert(code.name);
+-  }
++  return is_gecko ? function(s_cheats.gecko_codes) : function(s_cheats.ar_codes);
+ }
+ 
+ void SaveCheats()
+ {
+-  Common::IniFile local_ini;
+-  local_ini.Load(GetCheatsPath());
+-  ActionReplay::SaveCodes(&local_ini, s_ar_codes);
+-  Gecko::SaveCodes(local_ini, s_gecko_codes);
+-  local_ini.Save(GetCheatsPath());
++  CheatFile::SaveForGame(SConfig::GetInstance().GetGameID(), s_cheats);
+   s_cheats_changed = true;
++  s_cheats_need_refresh = true;
+ }
+ 
+ // Done when the menu is closed, so that a code which is only turned on for a moment never runs.
+@@ -444,62 +405,178 @@ void ApplyCheats()
+ 
+   const std::string game_id = SConfig::GetInstance().GetGameID();
+   const u16 revision = SConfig::GetInstance().GetRevision();
+-  ActionReplay::ApplyCodes(s_ar_codes, game_id, revision);
++  ActionReplay::ApplyCodes(s_cheats.ar_codes, game_id, revision);
++  Gecko::SetActiveCodes(s_cheats.gecko_codes, game_id, revision);
++}
+ 
+-  std::vector<Gecko::GeckoCode> gecko_codes = s_gecko_codes;
+-  for (Gecko::GeckoCode& code : gecko_codes)
++std::vector<CheatRow> GetCheatRows()
++{
++  std::vector<CheatRow> rows;
++  for (const bool favorite : {true, false})
+   {
+-    if (code.enabled && HasHook(code))
+-      s_running_hooks.insert(code.name);
+-    else if (s_running_hooks.contains(code.name))
+-      code.enabled = true;
++    for (const bool is_gecko : {false, true})
++    {
++      VisitCheats(is_gecko, [&](const auto& codes) {
++        for (size_t i = 0; i < codes.size(); ++i)
++        {
++          if (codes[i].favorite == favorite)
++            rows.push_back({is_gecko, i, favorite});
++        }
++      });
++    }
+   }
+-  Gecko::SetActiveCodes(gecko_codes, game_id, revision);
++  return rows;
+ }
+ 
+ std::vector<Row> CreateCheatsPage()
+ {
++  s_cheat_rows.clear();
+   if (!Config::AreCheatsEnabled())
+     return {{.label = "Turned off in Config > General"}};
+   if (AchievementManager::GetInstance().IsHardcoreModeActive())
+     return {{.label = "Not available in hardcore mode"}};
+ 
+-  LoadCheats();
++  s_cheat_rows = GetCheatRows();
+ 
+   std::vector<Row> rows;
+-  for (size_t i = 0; i < s_ar_codes.size(); ++i)
++  for (const auto& [is_gecko, index, favorite] : s_cheat_rows)
+   {
+-    rows.push_back({.label = s_ar_codes[i].name,
+-                    .value = [i] { return OnOff(s_ar_codes[i].enabled); },
+-                    .confirm =
+-                        [i] {
+-                          s_ar_codes[i].enabled = !s_ar_codes[i].enabled;
+-                          SaveCheats();
+-                          return Action::None;
+-                        }});
++    rows.push_back(
++        {.label = VisitCheats(is_gecko, [&](const auto& codes) { return codes[index].name; }),
++         .value =
++             [is_gecko, index] {
++               const bool enabled =
++                   VisitCheats(is_gecko, [&](const auto& codes) { return codes[index].enabled; });
++               if (is_gecko && !enabled && Gecko::IsHookInstalled(s_cheats.gecko_codes[index]))
++                 return std::string("Off after restart");
++               return OnOff(enabled);
++             },
++         .confirm =
++             [is_gecko, index] {
++               VisitCheats(is_gecko,
++                           [&](auto& codes) { codes[index].enabled = !codes[index].enabled; });
++               SaveCheats();
++               return Action::None;
++             },
++         .favorite = favorite});
+   }
+-  for (size_t i = 0; i < s_gecko_codes.size(); ++i)
++  if (rows.empty())
++    rows.push_back({.label = "This game has no cheats yet"});
++  rows.push_back(PageRow("Load Cheat File", Page::CheatFiles));
++  return rows;
++}
++
++// Selects the row that shows the code after its place in the list has changed.
++void ShowMovedCheat(bool is_gecko, size_t index)
++{
++  s_rows = CreateCheatsPage();
++  const auto it = std::ranges::find_if(s_cheat_rows, [&](const CheatRow& row) {
++    return row.is_gecko == is_gecko && row.index == index;
++  });
++  if (it != s_cheat_rows.end())
++    s_selected = it - s_cheat_rows.begin();
++}
++
++void ToggleFavorite()
++{
++  if (s_selected >= s_cheat_rows.size())
++    return;
++
++  const CheatRow row = s_cheat_rows[s_selected];
++  const size_t new_index = VisitCheats(row.is_gecko, [&](auto& codes) {
++    codes[row.index].favorite = !row.favorite;
++    // It becomes the last favorite, or the first of the others.
++    const auto it = codes.begin() + row.index;
++    const size_t favorite_count =
++        std::ranges::count_if(codes, [](const auto& code) { return code.favorite; });
++    const size_t target = row.favorite ? favorite_count : favorite_count - 1;
++    const auto target_it = codes.begin() + target;
++    if (target < row.index)
++      std::rotate(target_it, it, it + 1);
++    else
++      std::rotate(it, it + 1, target_it + 1);
++    return target;
++  });
++  SaveCheats();
++  ShowMovedCheat(row.is_gecko, new_index);
++}
++
++void MoveCheat(int direction)
++{
++  const size_t other = s_selected + direction;
++  if (s_selected >= s_cheat_rows.size() || other >= s_cheat_rows.size())
++    return;
++
++  const CheatRow row = s_cheat_rows[s_selected];
++  const CheatRow other_row = s_cheat_rows[other];
++  if (row.is_gecko != other_row.is_gecko || row.favorite != other_row.favorite)
++    return;
++
++  VisitCheats(row.is_gecko,
++              [&](auto& codes) { std::swap(codes[row.index], codes[other_row.index]); });
++  s_move_changed = true;
++  ShowMovedCheat(row.is_gecko, other_row.index);
++}
++
++void StopMovingCheat()
++{
++  s_is_moving = false;
++  if (std::exchange(s_move_changed, false))
++    SaveCheats();
++}
++
++std::vector<Row> CreateCheatFilesPage()
++{
++  std::vector<Row> rows;
++  for (const std::string& file : CheatFile::GetFiles(SConfig::GetInstance().GetGameID()))
+   {
+-    rows.push_back({.label = s_gecko_codes[i].name,
+-                    .value =
+-                        [i] {
+-                          const Gecko::GeckoCode& code = s_gecko_codes[i];
+-                          if (!code.enabled && s_running_hooks.contains(code.name))
+-                            return std::string("Off after restart");
+-                          return OnOff(code.enabled);
+-                        },
++    rows.push_back({.label = file,
++                    .value = [] { return std::string(">"); },
+                     .confirm =
+-                        [i] {
+-                          s_gecko_codes[i].enabled = !s_gecko_codes[i].enabled;
+-                          SaveCheats();
++                        [file] {
++                          s_cheat_file = file;
++                          ShowPage(Page::CheatFileMode);
+                           return Action::None;
+                         }});
+   }
+   if (rows.empty())
+-    rows.push_back({.label = "This game has no cheats yet"});
++    rows.push_back({.label = "No files in the Cheats folder of Dolphin's user folder"});
+   return rows;
+ }
+ 
++Row ImportRow(std::string label, CheatFile::ImportMode mode)
++{
++  return {.label = std::move(label),
++          .confirm =
++              [mode] {
++                const auto& config = SConfig::GetInstance();
++                const auto result =
++                    CheatFile::Import(CheatFile::GetDirectory() + s_cheat_file, config.GetGameID(),
++                                      config.GetRevision(), mode, CheatFile::CodeType::Gecko);
++                if (result.success)
++                {
++                  s_cheats_changed = true;
++                  s_cheats_need_refresh = true;
++                  s_notice = fmt::format("Added {} of the {} cheats in the file.", result.added,
++                                         result.found);
++                }
++                else
++                {
++                  s_notice = result.found == 0 ? "This file has no cheats that can be used." :
++                                                 "The cheats could not be saved.";
++                }
++                ShowPage(Page::Cheats);
++                return Action::None;
++              },
++          .ask_first = mode == CheatFile::ImportMode::Replace};
++}
++
++std::vector<Row> CreateCheatFileModePage()
++{
++  return {ImportRow("Add to the Cheats of This Game", CheatFile::ImportMode::Append),
++          ImportRow("Replace the Cheats of This Game", CheatFile::ImportMode::Replace)};
++}
++
+ void ShowPage(Page page)
+ {
+   if (s_page == Page::Main)
+@@ -518,8 +595,16 @@ void ShowPage(Page page)
+     s_rows = CreateSoundPage();
+     break;
+   case Page::Cheats:
++    s_cheats = CheatFile::LoadForGame(SConfig::GetInstance().GetGameID(),
++                                      SConfig::GetInstance().GetRevision());
+     s_rows = CreateCheatsPage();
+     break;
++  case Page::CheatFiles:
++    s_rows = CreateCheatFilesPage();
++    break;
++  case Page::CheatFileMode:
++    s_rows = CreateCheatFileModePage();
++    break;
+   }
+   s_first_visible = 0;
+   s_selected = page == Page::Main ? s_main_page_selected : 0;
+@@ -561,11 +646,29 @@ void UpdateView()
+     break;
+   case Page::Cheats:
+     view.title = "Cheats";
+-    view.hint = "A: On or Off    B: Back    Some only change after restarting the game.";
++    if (s_is_moving)
++      view.hint = "Up and Down: Move    Y: Done";
++    else if (Core::System::GetInstance().IsWii())
++      view.hint = "A: On or Off   X or -: Favorite   Y or +: Move   Some need a restart to change.";
++    else
++      view.hint = "A: On or Off   X: Favorite   Y: Move   B: Back   Some need a restart to change.";
++    view.is_wide = true;
++    break;
++  case Page::CheatFiles:
++    view.title = "Load Cheat File";
++    view.hint = "A: Select    B: Back";
++    view.is_wide = true;
++    break;
++  case Page::CheatFileMode:
++    view.title = s_cheat_file;
++    view.hint = "Replacing keeps a copy of your cheats in this list of files.    B: Back";
+     view.is_wide = true;
+     break;
+   }
+ 
++  if (!s_notice.empty())
++    view.hint = s_notice;
++
+   // Scroll no further than needed to show the selected row.
+   s_first_visible = std::min(s_first_visible, s_selected);
+   if (s_selected >= s_first_visible + MAX_VISIBLE_ROWS)
+@@ -580,9 +683,12 @@ void UpdateView()
+     view.rows.push_back({.label = row.label,
+                          .value = row.value ? row.value() : std::string{},
+                          .enabled = IsEnabled(row),
+-                         .can_change = static_cast<bool>(row.change)});
++                         .can_change = static_cast<bool>(row.change),
++                         .favorite = row.favorite});
+     if (s_asked && i == s_selected)
+       view.rows.back().value = "Press again";
++    if (s_is_moving && i == s_selected)
++      view.rows.back().value = "Moving";
+   }
+   view.selected = s_selected - s_first_visible;
+ 
+@@ -599,11 +705,34 @@ void MoveSelection(int direction)
+   } while (!IsEnabled(s_rows[s_selected]));
+ }
+ 
++Page GetParentPage(Page page)
++{
++  switch (page)
++  {
++  case Page::CheatFiles:
++    return Page::Cheats;
++  case Page::CheatFileMode:
++    return Page::CheatFiles;
++  default:
++    return Page::Main;
++  }
++}
++
+ Action Press(u32 button)
+ {
+   const bool was_asked = std::exchange(s_asked, false);
+   // Copied because changing the page replaces the rows
+   const Row row = s_rows[s_selected];
++  s_notice.clear();
++
++  if (s_is_moving)
++  {
++    if (button == BUTTON_UP || button == BUTTON_DOWN)
++      MoveCheat(button == BUTTON_UP ? -1 : 1);
++    else if (button != BUTTON_LEFT && button != BUTTON_RIGHT)
++      StopMovingCheat();
++    return Action::None;
++  }
+ 
+   switch (button)
+   {
+@@ -615,7 +744,7 @@ Action Press(u32 button)
+     return Action::None;
+   case BUTTON_LEFT:
+   case BUTTON_RIGHT:
+-    if (s_page == Page::Cheats)
++    if (s_page == Page::Cheats || s_page == Page::CheatFiles)
+     {
+       // The list can be long.
+       s_selected = button == BUTTON_LEFT ?
+@@ -638,7 +767,14 @@ Action Press(u32 button)
+       return Action::None;
+     if (s_page == Page::Main)
+       return Action::Resume;
+-    ShowPage(Page::Main);
++    ShowPage(GetParentPage(s_page));
++    return Action::None;
++  case BUTTON_FAVORITE:
++    if (s_page == Page::Cheats)
++      ToggleFavorite();
++    return Action::None;
++  case BUTTON_MOVE:
++    s_is_moving = s_page == Page::Cheats && s_selected < s_cheat_rows.size();
+     return Action::None;
+   default:
+     return Action::None;
+@@ -688,6 +824,13 @@ u32 GetHeldConfirmAndBack(const ControllerEmu::ControlGroup* buttons)
+   return (IsHeld(buttons, 0) ? BUTTON_CONFIRM : 0) | (IsHeld(buttons, 1) ? BUTTON_BACK : 0);
+ }
+ 
++// The buttons for favorites and for moving, which are next to each other
++u32 GetHeldCheatButtons(const ControllerEmu::ControlGroup* buttons, size_t first_index)
++{
++  return (IsHeld(buttons, first_index) ? BUTTON_FAVORITE : 0) |
++         (IsHeld(buttons, first_index + 1) ? BUTTON_MOVE : 0);
++}
++
+ u32 GetHeldAdapterButtons(int port)
+ {
+   constexpr int STICK_THRESHOLD = 50;
+@@ -711,6 +854,10 @@ u32 GetHeldAdapterButtons(int port)
+     held |= BUTTON_CONFIRM;
+   if ((status.button & PAD_BUTTON_B) != 0)
+     held |= BUTTON_BACK;
++  if ((status.button & PAD_BUTTON_X) != 0)
++    held |= BUTTON_FAVORITE;
++  if ((status.button & PAD_BUTTON_Y) != 0)
++    held |= BUTTON_MOVE;
+   return held;
+ }
+ }  // namespace
+@@ -733,6 +880,8 @@ u32 GetHeldButtons(Core::System& system)
+       held |= GetHeldDirections(Pad::GetGroup(i, PadGroup::DPad));
+       held |= GetHeldDirections(Pad::GetGroup(i, PadGroup::MainStick));
+       held |= GetHeldConfirmAndBack(Pad::GetGroup(i, PadGroup::Buttons));
++      // X and Y
++      held |= GetHeldCheatButtons(Pad::GetGroup(i, PadGroup::Buttons), 2);
+     }
+   }
+ 
+@@ -751,10 +900,14 @@ u32 GetHeldButtons(Core::System& system)
+       held |= GetHeldConfirmAndBack(buttons);
+       // 1 and 2 are the main buttons when the Wii Remote is held sideways.
+       held |= (IsHeld(buttons, 2) ? BUTTON_BACK : 0) | (IsHeld(buttons, 3) ? BUTTON_CONFIRM : 0);
++      // - and +
++      held |= GetHeldCheatButtons(buttons, 4);
+       held |= GetHeldDirections(Wiimote::GetNunchukGroup(i, NunchukGroup::Stick));
+       held |= GetHeldDirections(Wiimote::GetClassicGroup(i, ClassicGroup::DPad));
+       held |= GetHeldDirections(Wiimote::GetClassicGroup(i, ClassicGroup::LeftStick));
+       held |= GetHeldConfirmAndBack(Wiimote::GetClassicGroup(i, ClassicGroup::Buttons));
++      // X and Y
++      held |= GetHeldCheatButtons(Wiimote::GetClassicGroup(i, ClassicGroup::Buttons), 2);
+     }
+   }
+ 
+@@ -768,6 +921,7 @@ void Open(u32 held_buttons)
+   s_first_visible = 0;
+   s_main_page_selected = 0;
+   s_asked = false;
++  s_notice.clear();
+   s_ignored_buttons = held_buttons;
+   s_previous_buttons = 0;
+   RefreshSlot();
+@@ -780,13 +934,13 @@ void Open(u32 held_buttons)
+ void Close()
+ {
+   s_open = false;
++  StopMovingCheat();
+   ApplyCheats();
+ }
+ 
+-void OnGameStopped()
++bool TakeCheatListChanged()
+ {
+-  s_running_hooks.clear();
+-  s_cheats_changed = false;
++  return std::exchange(s_cheats_need_refresh, false);
+ }
+ 
+ bool IsOpen()
+@@ -898,6 +1052,7 @@ void Draw()
+   constexpr ImU32 SELECTED_COLOR = IM_COL32(48, 110, 190, 255);
+   constexpr ImU32 TEXT_COLOR = IM_COL32(240, 240, 240, 255);
+   constexpr ImU32 HINT_COLOR = IM_COL32(185, 190, 200, 255);
++  constexpr ImU32 STAR_COLOR = IM_COL32(255, 200, 60, 255);
+   constexpr ImU32 DISABLED_COLOR = IM_COL32(125, 130, 140, 255);
+ 
+   // Drawn behind other windows, which keeps messages readable.
+@@ -933,6 +1088,18 @@ void Draw()
+                        nullptr, 0.0f, &clip);
+   };
+ 
++  // Fonts don't always have a star.
++  const auto draw_star = [&](const ImVec2& center, float radius) {
++    for (int i = 0; i < 10; ++i)
++    {
++      const float angle = std::numbers::pi_v<float> * (0.2f * i - 0.5f);
++      const float distance = i % 2 == 0 ? radius : radius * 0.45f;
++      draw_list->PathLineTo(
++          ImVec2(center.x + std::cos(angle) * distance, center.y + std::sin(angle) * distance));
++    }
++    draw_list->PathFillConcave(STAR_COLOR);
++  };
++
+   draw_list->AddRectFilled(ImVec2(0.0f, 0.0f), screen, DIM_COLOR);
+   draw_list->AddRectFilled(top_left, ImVec2(top_left.x + width, top_left.y + height), PANEL_COLOR,
+                            text_size * 0.4f);
+@@ -959,7 +1126,13 @@ void Draw()
+     const float value_x = right - get_width(value, text_size);
+     const float text_y = y + (row_height - text_size) / 2.0f;
+     const ImU32 color = row.enabled ? TEXT_COLOR : DISABLED_COLOR;
+-    add_text(left, text_y, text_size, color, row.label, value_x);
++    float label_x = left;
++    if (row.favorite)
++    {
++      draw_star(ImVec2(left + text_size * 0.45f, y + row_height / 2.0f), text_size * 0.5f);
++      label_x += text_size * 1.25f;
++    }
++    add_text(label_x, text_y, text_size, color, row.label, value_x - text_size * 0.5f);
+     add_text(value_x, text_y, text_size, color, value, right + padding * 0.5f);
+     y += row_height;
+   }
+diff --git a/Source/Core/VideoCommon/QuickMenu.h b/Source/Core/VideoCommon/QuickMenu.h
+index 31940e3..cbfc490 100644
+--- a/Source/Core/VideoCommon/QuickMenu.h
++++ b/Source/Core/VideoCommon/QuickMenu.h
+@@ -24,6 +24,8 @@ enum Button : u32
+   BUTTON_RIGHT = 1 << 3,
+   BUTTON_CONFIRM = 1 << 4,
+   BUTTON_BACK = 1 << 5,
++  BUTTON_FAVORITE = 1 << 6,
++  BUTTON_MOVE = 1 << 7,
+ };
+ 
+ // What the hotkey thread has to do after an update. Changes to settings are made by the menu.
+@@ -52,8 +54,8 @@ void Close();
+ bool IsOpen();
+ // Without input, buttons that are held once it returns have to be released first.
+ Action Update(u32 held_buttons, bool has_input);
+-// Forgets what is only valid for one session of a game.
+-void OnGameStopped();
++// Whether the menu has saved changes to the game's list of cheats since the last call.
++bool TakeCheatListChanged();
+ 
+ // Draws the paused game again, with the menu if it is open.
+ void Redraw();
+diff --git a/Source/UnitTests/Core/CMakeLists.txt b/Source/UnitTests/Core/CMakeLists.txt
+index 652f499..1f27056 100644
+--- a/Source/UnitTests/Core/CMakeLists.txt
++++ b/Source/UnitTests/Core/CMakeLists.txt
+@@ -3,6 +3,7 @@ add_dolphin_test(PageFaultTest PageFaultTest.cpp)
+ add_dolphin_test(CoreTimingTest CoreTimingTest.cpp)
+ add_dolphin_test(NetPlayTest NetPlayTest.cpp)
+ add_dolphin_test(PatchAllowlistTest PatchAllowlistTest.cpp)
++add_dolphin_test(CheatFileTest CheatFileTest.cpp)
+ add_dolphin_test(StateSlotsTest StateSlotsTest.cpp)
+ 
+ add_dolphin_test(DSPAcceleratorTest DSP/DSPAcceleratorTest.cpp)
+diff --git a/Source/UnitTests/Core/CheatFileTest.cpp b/Source/UnitTests/Core/CheatFileTest.cpp
+new file mode 100644
+index 0000000..e9df373
+--- /dev/null
++++ b/Source/UnitTests/Core/CheatFileTest.cpp
+@@ -0,0 +1,141 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++#include "Common/IniFile.h"
++
++#include "Core/CheatFile.h"
++#include "Core/GeckoCodeConfig.h"
++
++using CheatFile::Cheats;
++using CheatFile::CodeType;
++using CheatFile::ImportMode;
++
++static std::vector<std::string> GetNames(const std::vector<Gecko::GeckoCode>& codes)
++{
++  std::vector<std::string> names;
++  for (const auto& code : codes)
++    names.push_back(code.name);
++  return names;
++}
++
++TEST(CheatFile, ParseWiiRDText)
++{
++  const Cheats cheats = CheatFile::Parse("RMCE01\r\nMario Kart Wii\r\n\r\n"
++                                         "Infinite Items [Someone]\r\n"
++                                         "04001234 00000001\r\n"
++                                         "c2001234 00000001\r\n"
++                                         "60000000 00000000\r\n"
++                                         "Works online = no\r\n\r\n"
++                                         "Choose Character\r\n"
++                                         "04XXXXXX 000000YY\r\n\r\n"
++                                         "Second\r\n\r\n"
++                                         "* 04005678 00000002\r\n",
++                                         CodeType::Gecko);
++  EXPECT_TRUE(cheats.ar_codes.empty());
++  ASSERT_EQ(GetNames(cheats.gecko_codes), (std::vector<std::string>{"Infinite Items", "Second"}));
++  const auto& code = cheats.gecko_codes[0];
++  EXPECT_EQ(code.creator, "Someone");
++  ASSERT_EQ(code.codes.size(), 3u);
++  EXPECT_EQ(code.codes[1].address, 0xc2001234u);
++  EXPECT_EQ(code.notes, std::vector<std::string>{"Works online = no"});
++  EXPECT_FALSE(code.enabled);
++}
++
++TEST(CheatFile, ParseIni)
++{
++  const Cheats cheats = CheatFile::Parse("[Core]\nCPUThread = True\n"
++                                         "[ActionReplay]\n$Moon Jump\n04001234 00000001\n"
++                                         "[Gecko]\n$Fast [Me]\n04001234 00000002\n*A note\n"
++                                         "[Gecko_Enabled]\n$Fast\n",
++                                         CodeType::Gecko);
++  ASSERT_EQ(cheats.ar_codes.size(), 1u);
++  EXPECT_EQ(cheats.ar_codes[0].name, "Moon Jump");
++  ASSERT_EQ(cheats.gecko_codes.size(), 1u);
++  EXPECT_EQ(cheats.gecko_codes[0].name, "Fast");
++  EXPECT_FALSE(cheats.gecko_codes[0].enabled);
++}
++
++TEST(CheatFile, ParseCht)
++{
++  const std::string file = "cheats = 2\n\n"
++                           "cheat0_desc = \"Infinite Health\"\n"
++                           "cheat0_code = \"04001234 00000001+04001238 00000002\"\n"
++                           "cheat0_enable = false\n\n"
++                           "cheat1_desc = \"Moon Jump\"\n"
++                           "cheat1_code = \"0400123C+00000003\"\n";
++  const Cheats cheats = CheatFile::Parse(file, CodeType::Gecko);
++  ASSERT_EQ(GetNames(cheats.gecko_codes),
++            (std::vector<std::string>{"Infinite Health", "Moon Jump"}));
++  EXPECT_EQ(cheats.gecko_codes[0].codes.size(), 2u);
++  EXPECT_EQ(cheats.gecko_codes[1].codes[0].data, 3u);
++
++  EXPECT_EQ(CheatFile::Parse(file, CodeType::ActionReplay).ar_codes.size(), 2u);
++}
++
++TEST(CheatFile, ParseOther)
++{
++  EXPECT_EQ(CheatFile::Parse("", CodeType::Gecko).GetCount(), 0u);
++  EXPECT_EQ(CheatFile::Parse("Just some text\nand more of it\n", CodeType::Gecko).GetCount(), 0u);
++}
++
++TEST(CheatFile, Merge)
++{
++  Common::IniFile default_ini;
++  default_ini.SetLines("Gecko", {"$Built-in", "04000000 00000001"});
++  default_ini.SetLines("Gecko_Enabled", {"$Built-in"});
++  Common::IniFile local_ini;
++  local_ini.SetLines("Gecko", {"$Mine", "04000000 00000002"});
++  const Cheats original{.gecko_codes = Gecko::LoadCodes(default_ini, local_ini)};
++  const Cheats file =
++      CheatFile::Parse("Mine\n04000000 00000003\n\nSame\n04000000 00000002\n", CodeType::Gecko);
++
++  Cheats cheats = original;
++  EXPECT_EQ(CheatFile::Merge(&cheats, file, ImportMode::Append), 1u);
++  EXPECT_EQ(GetNames(cheats.gecko_codes),
++            (std::vector<std::string>{"Built-in", "Mine", "Mine (2)"}));
++  EXPECT_TRUE(cheats.gecko_codes[0].enabled);
++
++  cheats = original;
++  EXPECT_EQ(CheatFile::Merge(&cheats, file, ImportMode::Replace), 2u);
++  EXPECT_EQ(GetNames(cheats.gecko_codes), (std::vector<std::string>{"Mine", "Same", "Built-in"}));
++  EXPECT_FALSE(cheats.gecko_codes[2].enabled);
++}
++
++TEST(CheatFile, OrderAndFavorites)
++{
++  Common::IniFile default_ini;
++  default_ini.SetLines("Gecko", {"$A", "04000000 00000001", "$B", "04000000 00000002"});
++  Common::IniFile local_ini;
++  local_ini.SetLines("Gecko", {"$C", "04000000 00000003", "$D", "04000000 00000004"});
++
++  auto codes = Gecko::LoadCodes(default_ini, local_ini);
++  EXPECT_EQ(GetNames(codes), (std::vector<std::string>{"A", "B", "C", "D"}));
++
++  // Nothing is written if it isn't needed.
++  std::vector<std::string> lines;
++  Gecko::SaveCodes(local_ini, codes);
++  local_ini.GetLines("Gecko_Order", &lines);
++  EXPECT_TRUE(lines.empty());
++
++  std::swap(codes[1], codes[3]);
++  codes[2].favorite = true;
++  Gecko::SaveCodes(local_ini, codes);
++  codes = Gecko::LoadCodes(default_ini, local_ini);
++  EXPECT_EQ(GetNames(codes), (std::vector<std::string>{"C", "A", "D", "B"}));
++  EXPECT_TRUE(codes[0].favorite);
++  EXPECT_FALSE(codes[1].favorite);
++
++  // And going back to the original order removes it again.
++  std::ranges::sort(codes, {}, &Gecko::GeckoCode::name);
++  codes[2].favorite = false;
++  Gecko::SaveCodes(local_ini, codes);
++  codes = Gecko::LoadCodes(default_ini, local_ini);
++  EXPECT_EQ(GetNames(codes), (std::vector<std::string>{"A", "B", "C", "D"}));
++}
+-- 
+2.43.0
+

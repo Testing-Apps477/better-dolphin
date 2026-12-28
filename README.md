@@ -39,6 +39,10 @@ A Wii Remote uses − as the button to hold, then + to stop, HOME for the quick 
 
 *Cheats* turns the game's cheats on and off while you play. Add them first in *Properties* of the game, and turn on *Enable Cheats* in *Config > General*. Changes start when you resume. A cheat that shows *Off after restart* keeps running until you close the game, because stopping it earlier could crash the game. Other cheats may also need a restart to show a change, which can't be detected.
 
+X marks a cheat as a favorite, which keeps it at the top. Y picks a cheat up, up and down move it, and Y puts it down (− and + on a Wii Remote). In Dolphin's own cheat lists (*Tools > Cheats Manager*, or *Properties* of a game), drag cheats to move them and use *Add to Favorites*. Both places show the same order. AR and Gecko codes are separate lists, so a cheat only moves among those of its type.
+
+*Load Cheat File* reads `.ini`, `.txt`, `.cht` and `.gct` files. The quick menu lists the ones in the `Cheats` folder of Dolphin's user folder, and the cheat lists have a button to choose any file. The cheats are added to those of the game, or replace them. Replacing first saves a copy in `Cheats/Backup`, which can be loaded the same way. New cheats start turned off. Text files that don't name their type are read as Gecko codes, except in the *AR Codes* list.
+
 It saves and loads states, shows the screenshot of the selected slot, and changes graphics, sound and speed. Changes to graphics show when the game continues. It isn't available during NetPlay.
 
 ### Save states
