@@ -1,0 +1,273 @@
+From 212e723d6b3cfd0dd569d9bf72df8a808b2b8b2f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 22:58:20 +0000
+Subject: [PATCH] VideoCommon: Keep scene effects in games that copy the
+ finished scene
+
+Games such as Super Mario Galaxy copy the scene, use the EFB for their own
+effects and draw the copy again, which erased the scene effects. Copies
+that ask for a clear while writing to the EFB is turned off, as in Skyward
+Sword, made them get skipped.
+---
+ Source/Core/VideoCommon/BPStructs.cpp       |   2 +-
+ Source/Core/VideoCommon/SceneEffects.cpp    | 105 +++++++++++++++-----
+ Source/Core/VideoCommon/SceneEffects.h      |  37 +++++--
+ Source/Core/VideoCommon/VertexManagerBase.h |   5 +-
+ 4 files changed, 112 insertions(+), 37 deletions(-)
+
+diff --git a/Source/Core/VideoCommon/BPStructs.cpp b/Source/Core/VideoCommon/BPStructs.cpp
+index de73d35f62..b0e9285d76 100644
+--- a/Source/Core/VideoCommon/BPStructs.cpp
++++ b/Source/Core/VideoCommon/BPStructs.cpp
+@@ -301,7 +301,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
+ 
+     if (destStride != 0)
+     {
+-      g_scene_effects->OnEFBCopy(PE_copy.copy_to_xfb, PE_copy.clear);
++      g_scene_effects->OnEFBCopy(srcRect, destAddr);
+ 
+       // bpmem.zcontrol.pixel_format to PixelFormat::Z24 is when the game wants to copy from
+       // ZBuffer (Zbuffer uses 24-bit Format)
+diff --git a/Source/Core/VideoCommon/SceneEffects.cpp b/Source/Core/VideoCommon/SceneEffects.cpp
+index bc792136b6..5a649b8fe1 100644
+--- a/Source/Core/VideoCommon/SceneEffects.cpp
++++ b/Source/Core/VideoCommon/SceneEffects.cpp
+@@ -345,6 +345,22 @@ bool CoversMostOfScreen(const Viewport& viewport)
+ SceneEffects::SceneEffects() = default;
+ SceneEffects::~SceneEffects() = default;
+ 
++void SceneEffects::Interrupt(Interruption type)
++{
++  if (m_interruption == Interruption::None)
++  {
++    ++m_interruption_count;
++    if (!m_applied && m_interruption_count == m_expected_interruption &&
++        g_ActiveConfig.iSceneEffectsTrigger == static_cast<int>(Trigger::BeforeOverlay))
++    {
++      Apply();
++    }
++  }
++  // What follows a 2D layer is less likely to be the scene, so a copy doesn't replace one
++  if (m_interruption != Interruption::Layer)
++    m_interruption = type;
++}
++
+ void SceneEffects::OnDraw()
+ {
+   if (!g_ActiveConfig.UseSceneEffects() || !bpmem.blendmode.color_update ||
+@@ -355,57 +371,94 @@ void SceneEffects::OnDraw()
+ 
+   if (xfmem.projection.type == ProjectionType::Perspective)
+   {
+-    // The sky often has its own projection and doesn't write to the depth buffer
+-    if (!bpmem.zmode.test_enable || !bpmem.zmode.update_enable)
++    // The sky often has its own projection and doesn't write to the depth buffer. After a copy, it
++    // is also possible that only transparent surfaces are left, which don't write to it either.
++    const Viewport& viewport = xfmem.viewport;
++    const bool same_view = m_projection == xfmem.projection.rawProjection &&
++                           m_viewport.wd == viewport.wd && m_viewport.ht == viewport.ht &&
++                           m_viewport.xOrig == viewport.xOrig && m_viewport.yOrig == viewport.yOrig;
++    const bool continues_after_copy =
++        m_has_scene && m_interruption == Interruption::Copy && same_view;
++    if (!bpmem.zmode.test_enable || (!bpmem.zmode.update_enable && !continues_after_copy))
+       return;
+ 
+     // After a 2D layer, only the same point of view means that the scene continues. Items in menus
+     // are also drawn in 3D.
+-    const Viewport& viewport = xfmem.viewport;
+-    if (m_has_scene && m_in_overlay &&
+-        (m_projection != xfmem.projection.rawProjection || m_viewport.wd != viewport.wd ||
+-         m_viewport.ht != viewport.ht || m_viewport.xOrig != viewport.xOrig ||
+-         m_viewport.yOrig != viewport.yOrig))
+-    {
++    if (m_has_scene && m_interruption == Interruption::Layer && !same_view)
+       return;
+-    }
+ 
+     m_has_scene = true;
+-    m_in_overlay = false;
++    m_interruption = Interruption::None;
+     m_projection = xfmem.projection.rawProjection;
+     m_viewport = viewport;
+   }
+-  else if (m_has_scene && !m_in_overlay)
++  else
+   {
+-    m_in_overlay = true;
+-    ++m_overlay_count;
+-    if (!m_applied && m_overlay_count == m_expected_overlay &&
+-        g_ActiveConfig.iSceneEffectsTrigger == static_cast<int>(Trigger::BeforeOverlay))
++    if (m_has_scene)
++      Interrupt(Interruption::Layer);
++
++    if (m_screen_copies.empty() || bpmem.blendmode.blend_enable || bpmem.blendmode.UseLogicOp())
++      return;
++
++    for (const u32 i : g_vertex_manager->UsedTextures())
+     {
+-      Apply();
++      const u32 address = bpmem.tex.GetUnit(i).texImage3.image_base << 5;
++      const auto copy = std::ranges::find(m_screen_copies, address, &ScreenCopy::address);
++      if (copy != m_screen_copies.end())
++      {
++        m_restored_interruption = copy->interruption;
++        // The EFB may have been cleared since then
++        m_has_scene = true;
++        m_interruption = Interruption::Layer;
++      }
+     }
+   }
+ }
+ 
+-void SceneEffects::OnEFBCopy(bool copy_to_xfb, bool clear)
++void SceneEffects::OnEFBCopy(const MathUtil::Rectangle<int>& source, u32 address)
+ {
+-  if (copy_to_xfb)
++  if (!g_ActiveConfig.UseSceneEffects())
++    return;
++
++  const UPE_Copy copy = bpmem.triggerEFBCopy;
++  if (copy.copy_to_xfb)
+   {
+-    if (m_has_scene && !m_applied && g_ActiveConfig.UseSceneEffects())
+-      Apply();
+-    // If the scene is the last thing in the frame, this is a layer that doesn't exist
+     if (m_has_scene)
+-      m_expected_overlay = m_in_overlay ? m_overlay_count : m_overlay_count + 1;
++    {
++      if (!m_applied)
++        Apply();
++      if (m_restored_interruption != 0)
++        m_expected_interruption = m_restored_interruption;
++      else if (m_interruption != Interruption::None)
++        m_expected_interruption = m_interruption_count;
++      else  // The scene is the last thing in the frame, so this is one that doesn't exist
++        m_expected_interruption = m_interruption_count + 1;
++    }
+     m_applied = false;
+     m_has_scene = false;
+-    m_in_overlay = false;
+-    m_overlay_count = 0;
++    m_interruption = Interruption::None;
++    m_interruption_count = 0;
++    m_restored_interruption = 0;
++    m_screen_copies.clear();
++    return;
+   }
+-  else if (clear)
++
++  const bool covers_screen = source.GetWidth() >= 400 && source.GetHeight() >= 300;
++  if (m_has_scene && covers_screen && bpmem.zcontrol.pixel_format != PixelFormat::Z24)
++  {
++    Interrupt(Interruption::Copy);
++    std::erase_if(m_screen_copies, [&](const ScreenCopy& i) { return i.address == address; });
++    if (!copy.half_scale)
++      m_screen_copies.push_back({address, m_interruption_count});
++  }
++
++  // Skyward Sword asks for a clear with every copy, but turns off writing to the EFB
++  if (copy.clear && bpmem.blendmode.color_update && bpmem.zmode.update_enable && covers_screen &&
++      m_restored_interruption == 0)
+   {
+     // What was drawn until now was only for a texture
+     m_has_scene = false;
+-    m_in_overlay = false;
++    m_interruption = Interruption::None;
+   }
+ }
+ 
+diff --git a/Source/Core/VideoCommon/SceneEffects.h b/Source/Core/VideoCommon/SceneEffects.h
+index 41db047afb..07360a11f7 100644
+--- a/Source/Core/VideoCommon/SceneEffects.h
++++ b/Source/Core/VideoCommon/SceneEffects.h
+@@ -5,6 +5,7 @@
+ 
+ #include <array>
+ #include <memory>
++#include <vector>
+ 
+ #include "Common/CommonTypes.h"
+ #include "Common/MathUtil.h"
+@@ -27,7 +28,7 @@ class SceneEffects
+ public:
+   enum class Trigger : int
+   {
+-    // At the orthographic draw that covers most of the screen and comes after the 3D scene
++    // At the first orthographic draw or copy of the whole screen that comes after the 3D scene
+     BeforeOverlay = 0,
+     // When the finished picture is copied to the XFB, which includes 2D elements
+     EndOfFrame = 1,
+@@ -38,8 +39,8 @@ public:
+ 
+   // Has to be called before each draw, while no utility draw is in progress.
+   void OnDraw();
+-  // Has to be called before each copy from the EFB.
+-  void OnEFBCopy(bool copy_to_xfb, bool clear);
++  // Has to be called before each copy from the EFB, which bpmem describes.
++  void OnEFBCopy(const MathUtil::Rectangle<int>& source, u32 address);
+ 
+ private:
+   enum Pass : u32
+@@ -96,11 +97,31 @@ private:
+   // State of the 3D scene in the current frame
+   bool m_has_scene = false;
+   bool m_applied = false;
+-  // Some games draw 2D layers in the middle of the scene, for example Wind Waker between the
+-  // landscape and everything else. The previous frame tells which layer is the one after the scene.
+-  bool m_in_overlay = false;
+-  u32 m_overlay_count = 0;
+-  u32 m_expected_overlay = 1;
++
++  // The scene can be interrupted by 2D layers and by copies of the whole screen, for example for
++  // water. Wind Waker does this between the landscape and everything else. The previous frame tells
++  // which interruption is the end of the scene.
++  enum class Interruption
++  {
++    None,
++    Layer,
++    Copy,
++  };
++  void Interrupt(Interruption type);
++
++  Interruption m_interruption = Interruption::None;
++  u32 m_interruption_count = 0;
++  u32 m_expected_interruption = 1;
++  // Games like Super Mario Galaxy copy the finished scene, use the EFB for their own effects and
++  // then draw the copy again, so the copy is what has to include the effects.
++  struct ScreenCopy
++  {
++    u32 address;
++    u32 interruption;
++  };
++  std::vector<ScreenCopy> m_screen_copies;
++  u32 m_restored_interruption = 0;
++
+   Projection::Raw m_projection{};
+   Viewport m_viewport{};
+ 
+diff --git a/Source/Core/VideoCommon/VertexManagerBase.h b/Source/Core/VideoCommon/VertexManagerBase.h
+index 84d0c54460..de204138e8 100644
+--- a/Source/Core/VideoCommon/VertexManagerBase.h
++++ b/Source/Core/VideoCommon/VertexManagerBase.h
+@@ -196,6 +196,9 @@ public:
+   void DrawSubmittedDrawData(FramebufferManager* framebuffer_manager,
+                              const SubmittedDrawCallData& draw_call_data);
+ 
++  // Texture units that the current TEV setup reads
++  BitSet32 UsedTextures() const;
++
+ protected:
+   // When utility uniforms are used, the GX uniforms need to be re-written afterwards.
+   static void InvalidateConstants();
+@@ -224,8 +227,6 @@ protected:
+   void CalculateZSlope(NativeVertexFormat* format);
+   void CalculateNormals(NativeVertexFormat* format);
+ 
+-  BitSet32 UsedTextures() const;
+-
+   u8* m_cur_buffer_pointer = nullptr;
+   u8* m_base_buffer_pointer = nullptr;
+   u8* m_end_buffer_pointer = nullptr;
+-- 
+2.43.0
+
