@@ -1,0 +1,217 @@
+From 80266120303eb048e8a71d8bfb3c02d78a305d75 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 01:08:39 +0000
+Subject: [PATCH] Core: Keep save states loadable across versions and cycle
+ through all slots
+
+The constants that material maps and surface shine add to the pixel shader
+were part of save states, so states stopped loading whenever they changed.
+Now only the constants of official Dolphin are saved, in its format. States
+of earlier versions, with 16 or 32 bytes more, still load.
+
+The hotkey for the next slot goes through all 999 slots. Going back from the
+first slot goes to the last used one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPpYEN23KfngkYhuonP
+---
+ Source/Core/Common/ChunkFile.h                | 11 +++++++
+ Source/Core/Core/State.cpp                    | 19 +++++-------
+ Source/Core/Core/State.h                      |  4 +--
+ .../Core/VideoCommon/PixelShaderManager.cpp   | 31 ++++++++++++++++++-
+ Source/Core/VideoCommon/PixelShaderManager.h  |  2 ++
+ Source/UnitTests/Core/StateSlotsTest.cpp      | 27 +++++++---------
+ 6 files changed, 64 insertions(+), 30 deletions(-)
+
+diff --git a/Source/Core/Common/ChunkFile.h b/Source/Core/Common/ChunkFile.h
+index 7ae4d7e..25a5a09 100644
+--- a/Source/Core/Common/ChunkFile.h
++++ b/Source/Core/Common/ChunkFile.h
+@@ -241,6 +241,17 @@ public:
+     return previous_pointer;
+   }
+ 
++  // Whether the value is what comes after the next skip_size bytes. Doesn't move.
++  bool IsNextValueAfter(size_t skip_size, u32 value) const
++  {
++    if (!IsReadMode() ||
++        static_cast<size_t>(m_ptr_end - *m_ptr_current) < skip_size + sizeof(value))
++    {
++      return false;
++    }
++    return std::memcmp(*m_ptr_current + skip_size, &value, sizeof(value)) == 0;
++  }
++
+   u32 GetOffsetFromPreviousPosition(u8* previous_pointer)
+   {
+     return static_cast<u32>((*m_ptr_current) - previous_pointer);
+diff --git a/Source/Core/Core/State.cpp b/Source/Core/Core/State.cpp
+index 0a95a5d..5efebce 100644
+--- a/Source/Core/Core/State.cpp
++++ b/Source/Core/Core/State.cpp
+@@ -1148,25 +1148,22 @@ void SelectSlot(u32 slot)
+                        std::move(preview.screenshot));
+ }
+ 
+-// Returns the last slot that GetNextSlot() goes to before it starts over.
+-static u32 GetLastReachableSlot()
+-{
+-  const std::vector<u32> used_slots = GetUsedSlots();
+-  const u32 last_used_slot =
+-      std::max(used_slots.empty() ? 0 : used_slots.back(), s_highest_saved_slot.load());
+-  return std::clamp(last_used_slot + 1, NUM_HOTKEY_STATES, NUM_STATES);
+-}
+-
+ u32 GetNextSlot()
+ {
+   const u32 slot = s_selected_slot;
+-  return slot >= GetLastReachableSlot() ? 1 : slot + 1;
++  return slot >= NUM_STATES ? 1 : slot + 1;
+ }
+ 
+ u32 GetPreviousSlot()
+ {
+   const u32 slot = s_selected_slot;
+-  return slot <= 1 ? GetLastReachableSlot() : slot - 1;
++  if (slot > 1)
++    return slot - 1;
++
++  const std::vector<u32> used_slots = GetUsedSlots();
++  const u32 last_used_slot =
++      std::max(used_slots.empty() ? 0 : used_slots.back(), s_highest_saved_slot.load());
++  return last_used_slot > 1 ? last_used_slot : NUM_STATES;
+ }
+ 
+ void SaveSelected(Core::System& system)
+diff --git a/Source/Core/Core/State.h b/Source/Core/Core/State.h
+index c0cc084..e19d042 100644
+--- a/Source/Core/Core/State.h
++++ b/Source/Core/Core/State.h
+@@ -137,8 +137,8 @@ void SetSelectedSlot(u32 slot);
+ // Also shows the slot and its screenshot on screen.
+ void SelectSlot(u32 slot);
+ 
+-// These wrap around after the slot that follows the last used one, so that hotkeys don't have to go
+-// through hundreds of empty slots. They always include the slots that have their own hotkeys.
++// The next slot goes through all slots. The slot before the first one is the last used slot, so
++// that recent saves can be reached without going through hundreds of empty slots.
+ u32 GetNextSlot();
+ u32 GetPreviousSlot();
+ 
+diff --git a/Source/Core/VideoCommon/PixelShaderManager.cpp b/Source/Core/VideoCommon/PixelShaderManager.cpp
+index 586a566..223e68b 100644
+--- a/Source/Core/VideoCommon/PixelShaderManager.cpp
++++ b/Source/Core/VideoCommon/PixelShaderManager.cpp
+@@ -3,8 +3,11 @@
+ 
+ #include "VideoCommon/PixelShaderManager.h"
+ 
++#include <array>
++#include <cstddef>
+ #include <iterator>
+ 
++#include "Common/Align.h"
+ #include "Common/ChunkFile.h"
+ #include "Common/CommonTypes.h"
+ #include "VideoCommon/FramebufferManager.h"
+@@ -555,6 +558,32 @@ void PixelShaderManager::SetBoundingBoxActive(bool active)
+   dirty = true;
+ }
+ 
++// Save states only contain the constants that official Dolphin has, in the same format, so that
++// they can be loaded no matter which constants this version adds after them.
++void PixelShaderManager::DoConstantsState(PointerWrap& p)
++{
++  constexpr u32 SAVED_SIZE = offsetof(PixelShaderConstants, material_maps);
++  constexpr u32 OFFICIAL_SIZE = Common::AlignUp(SAVED_SIZE, alignof(PixelShaderConstants));
++  std::array<u8, OFFICIAL_SIZE - SAVED_SIZE> padding{};
++
++  p.DoArray(reinterpret_cast<u8*>(&constants), SAVED_SIZE);
++  p.DoArray(padding);
++
++  // Earlier versions also saved the added constants, which took up 16 and later 32 bytes. Find out
++  // from the position of the marker that follows. The larger size has to be checked first, because
++  // an added constant could look like the marker.
++  constexpr u32 MARKER = 0x42;
++  for (const u32 added_size : {32u, 16u})
++  {
++    if (p.IsNextValueAfter(added_size, MARKER))
++    {
++      std::array<u8, 32> added_constants;
++      p.DoArray(added_constants.data(), added_size);
++      break;
++    }
++  }
++}
++
+ void PixelShaderManager::DoState(PointerWrap& p)
+ {
+   p.Do(m_fog_range_adjusted_changed);
+@@ -562,7 +591,7 @@ void PixelShaderManager::DoState(PointerWrap& p)
+   p.Do(m_indirect_dirty);
+   p.Do(m_dest_alpha_dirty);
+ 
+-  p.Do(constants);
++  DoConstantsState(p);
+ 
+   if (p.IsReadMode())
+   {
+diff --git a/Source/Core/VideoCommon/PixelShaderManager.h b/Source/Core/VideoCommon/PixelShaderManager.h
+index e7b3e6d..fd3d5b2 100644
+--- a/Source/Core/VideoCommon/PixelShaderManager.h
++++ b/Source/Core/VideoCommon/PixelShaderManager.h
+@@ -62,6 +62,8 @@ public:
+   bool custom_constants_dirty = false;
+ 
+ private:
++  void DoConstantsState(PointerWrap& p);
++
+   bool m_fog_range_adjusted_changed = false;
+   bool m_viewport_changed = false;
+   bool m_indirect_dirty = false;
+diff --git a/Source/UnitTests/Core/StateSlotsTest.cpp b/Source/UnitTests/Core/StateSlotsTest.cpp
+index b0ce285..a862fab 100644
+--- a/Source/UnitTests/Core/StateSlotsTest.cpp
++++ b/Source/UnitTests/Core/StateSlotsTest.cpp
+@@ -63,27 +63,22 @@ TEST_F(StateSlotsTest, FindsOnlySlotsOfTheGame)
+   EXPECT_EQ(State::GetUsedSlots(), expected);
+ }
+ 
+-TEST_F(StateSlotsTest, CyclesThroughUsedSlots)
++TEST_F(StateSlotsTest, CyclesThroughAllSlots)
+ {
+-  // The slots that have hotkeys are always included.
+-  EXPECT_EQ(State::GetPreviousSlot(), 10u);
+-  State::SetSelectedSlot(10);
+-  EXPECT_EQ(State::GetNextSlot(), 1u);
++  for (u32 slot = 1; slot <= 999; ++slot)
++  {
++    EXPECT_EQ(State::GetSelectedSlot(), slot);
++    State::SetSelectedSlot(State::GetNextSlot());
++  }
++  EXPECT_EQ(State::GetSelectedSlot(), 1u);
+ 
+-  // The slot after the last used one is where the next state can go.
++  // Without any states, going back from the first slot goes to the very last one.
++  EXPECT_EQ(State::GetPreviousSlot(), 999u);
+   CreateFile(m_game_id + ".s25");
+-  EXPECT_EQ(State::GetNextSlot(), 11u);
++  EXPECT_EQ(State::GetPreviousSlot(), 25u);
+   State::SetSelectedSlot(25);
++  EXPECT_EQ(State::GetPreviousSlot(), 24u);
+   EXPECT_EQ(State::GetNextSlot(), 26u);
+-  State::SetSelectedSlot(26);
+-  EXPECT_EQ(State::GetNextSlot(), 1u);
+-  EXPECT_EQ(State::GetPreviousSlot(), 25u);
+-
+-  CreateFile(m_game_id + ".s999");
+-  State::SetSelectedSlot(999);
+-  EXPECT_EQ(State::GetNextSlot(), 1u);
+-  State::SetSelectedSlot(1);
+-  EXPECT_EQ(State::GetPreviousSlot(), 999u);
+ 
+   State::SetSelectedSlot(1000);
+   EXPECT_EQ(State::GetSelectedSlot(), 999u);
+-- 
+2.43.0
+
