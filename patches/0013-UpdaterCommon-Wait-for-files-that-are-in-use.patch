@@ -1,0 +1,190 @@
+From c613d8c556a1f86c9ca7cbd9ce55ae13f65cf615 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 04:15:18 +0000
+Subject: [PATCH] UpdaterCommon: Wait for files that are in use
+
+When a second Dolphin was open, installing an update failed after some files
+had been replaced, and the message did not say why.
+
+The updater now checks all files before it replaces any. If one is in use, it
+waits for 15 seconds, then names the file and offers to try again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPpVnWj8qMpBzYRfBHR
+---
+ Source/Core/MacUpdater/MacUI.mm             |  6 ++
+ Source/Core/UpdaterCommon/UI.h              |  2 +
+ Source/Core/UpdaterCommon/UpdaterCommon.cpp | 99 ++++++++++++++++++++-
+ Source/Core/WinUpdater/WinUI.cpp            |  6 ++
+ 4 files changed, 109 insertions(+), 4 deletions(-)
+
+diff --git a/Source/Core/MacUpdater/MacUI.mm b/Source/Core/MacUpdater/MacUI.mm
+index b52da31..4304e87 100644
+--- a/Source/Core/MacUpdater/MacUI.mm
++++ b/Source/Core/MacUpdater/MacUI.mm
+@@ -139,6 +139,12 @@ void UI::Init()
+ {
+ }
+ 
++// Only installing a package asks this, which is not done on macOS.
++bool UI::AskRetry(const std::string& text)
++{
++  return false;
++}
++
+ // test-updater.py only works on Windows.
+ bool UI::IsTestMode()
+ {
+diff --git a/Source/Core/UpdaterCommon/UI.h b/Source/Core/UpdaterCommon/UI.h
+index 3b441ea..870d724 100644
+--- a/Source/Core/UpdaterCommon/UI.h
++++ b/Source/Core/UpdaterCommon/UI.h
+@@ -10,6 +10,8 @@
+ namespace UI
+ {
+ void Error(const std::string& text);
++// Asks whether to try again. Returns false if the user cancels.
++bool AskRetry(const std::string& text);
+ 
+ void SetDescription(const std::string& text);
+ 
+diff --git a/Source/Core/UpdaterCommon/UpdaterCommon.cpp b/Source/Core/UpdaterCommon/UpdaterCommon.cpp
+index 5d09cb8..3a1b233 100644
+--- a/Source/Core/UpdaterCommon/UpdaterCommon.cpp
++++ b/Source/Core/UpdaterCommon/UpdaterCommon.cpp
+@@ -732,6 +732,97 @@ struct Options
+   std::optional<std::string> log_file;
+ };
+ 
++// Checks whether another program, usually Dolphin itself, keeps the file from being replaced.
++static bool IsFileInUse(const std::string& path)
++{
++#ifdef _WIN32
++  // Requires the access that replacing the file needs. This fails for programs that are running.
++  const HANDLE file =
++      CreateFileW(UTF8ToWString(path).c_str(), GENERIC_WRITE | DELETE,
++                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
++                  FILE_ATTRIBUTE_NORMAL, nullptr);
++  if (file != INVALID_HANDLE_VALUE)
++  {
++    CloseHandle(file);
++    return false;
++  }
++  const DWORD error = GetLastError();
++  if (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION)
++    return false;  // Not there, or a problem that shows up when the file is replaced.
++  LogToFile("%s is in use.\n", path.c_str());
++  return true;
++#else
++  return false;
++#endif
++}
++
++static std::optional<std::string> FindFileInUse(const TodoList& todo,
++                                                const std::string& install_base_path)
++{
++  const auto in_use = [&](const std::string& filename) {
++#ifdef _WIN32
++    // The running updater is moved out of the way instead of being overwritten.
++    if (std::filesystem::path(Common::GetModuleName(nullptr).value()).filename() == filename)
++      return false;
++#endif
++    return IsFileInUse(install_base_path + DIR_SEP + filename);
++  };
++  for (const auto& op : todo.to_update)
++  {
++    if (in_use(op.filename))
++      return op.filename;
++  }
++  for (const auto& op : todo.to_delete)
++  {
++    if (in_use(op.filename))
++      return op.filename;
++  }
++  return std::nullopt;
++}
++
++// Replaces the files once none of them is in use. Files that were already replaced are skipped, so
++// this can be repeated. Returns false if the user gives up.
++static bool ReplaceFiles(const TodoList& todo, const std::string& install_base_path,
++                         const std::string& temp_dir)
++{
++  while (true)
++  {
++    // Dolphin's files can stay locked for a moment after it closes, for example by a virus scanner.
++    constexpr int ATTEMPTS = 15;
++    std::optional<std::string> file_in_use;
++    for (int i = 0; i < ATTEMPTS; ++i)
++    {
++      if (i != 0)
++        UI::Sleep(1);
++      file_in_use = FindFileInUse(todo, install_base_path);
++      if (file_in_use)
++      {
++        UI::SetDescription(fmt::format("Waiting for {} to be closed...", *file_in_use));
++        continue;
++      }
++      UI::SetDescription("Installing the update...");
++      if (UpdateFiles(todo.to_update, install_base_path, temp_dir) &&
++          DeleteObsoleteFiles(todo.to_delete, install_base_path))
++      {
++        return true;
++      }
++    }
++
++    const std::string message =
++        file_in_use ? fmt::format("{} is still in use, so the update can't replace it.\n\nClose "
++                                  "every Dolphin window, then choose Retry.",
++                                  *file_in_use) :
++                      std::string("Some files could not be replaced. Updater.log says which "
++                                  "ones.\n\nClose every Dolphin window, then choose Retry.");
++    if (!UI::AskRetry(message + "\n\nIf you cancel, you can keep using your current version and "
++                                "update later."))
++    {
++      LogToFile("Canceled by the user.\n");
++      return false;
++    }
++  }
++}
++
+ static bool InstallPackage(const Options& opts)
+ {
+   LogToFile("Package:       %s\n", opts.package_url->c_str());
+@@ -764,13 +855,13 @@ static bool InstallPackage(const Options& opts)
+   });
+   todo.Log();
+ 
+-  if (!PlatformVersionCheck(todo.to_update, opts.install_base_path, temp_dir) ||
+-      !UpdateFiles(todo.to_update, opts.install_base_path, temp_dir) ||
+-      !DeleteObsoleteFiles(todo.to_delete, opts.install_base_path))
++  if (!PlatformVersionCheck(todo.to_update, opts.install_base_path, temp_dir))
+   {
+-    FatalError("Some files could not be replaced.");
++    FatalError("Windows or the VC++ Runtime could not be updated.");
+     return false;
+   }
++  if (!ReplaceFiles(todo, opts.install_base_path, temp_dir))
++    return false;
+ 
+   UI::SetCurrentMarquee(false);
+   UI::SetTotalMarquee(false);
+diff --git a/Source/Core/WinUpdater/WinUI.cpp b/Source/Core/WinUpdater/WinUI.cpp
+index 4b62f5a..404ef82 100644
+--- a/Source/Core/WinUpdater/WinUI.cpp
++++ b/Source/Core/WinUpdater/WinUI.cpp
+@@ -204,6 +204,12 @@ void Error(const std::string& text)
+   }
+ }
+ 
++bool AskRetry(const std::string& text)
++{
++  return MessageBox(nullptr, UTF8ToWString(text).c_str(), L"Dolphin Updater",
++                    MB_RETRYCANCEL | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST) == IDRETRY;
++}
++
+ void SetCurrentProgress(int current, int total)
+ {
+   SendMessage(current_progressbar_handle, PBM_SETRANGE32, 0, total);
+-- 
+2.43.0
+

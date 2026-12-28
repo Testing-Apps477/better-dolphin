@@ -3,7 +3,7 @@
 Current Dolphin plus a small set of changes, kept as patches in `patches/`.
 
 - **Build:** GitHub builds a Windows version whenever the patches change and publishes it under **Releases**. Download the zip once, extract it and run `Dolphin.exe`.
-- **Updating:** in Dolphin, use *Help > Check for Updates*. It downloads the newest build from Releases, installs it and restarts Dolphin. The same button is in *Settings > General*. Your settings, saves and texture packs are kept.
+- **Updating:** in Dolphin, use *Help > Check for Updates*. It downloads the newest build from Releases, installs it and restarts Dolphin. The same button is in *Settings > General*. Your settings, saves and texture packs are kept. If another Dolphin window is still open, the updater asks you to close it first.
 - **Official Dolphin releases:** *Help > Check for Official Dolphin Release* only tells you whether there is one that this version doesn't include yet. It never installs it, because that would replace this version.
 
 ## Adding a new official release

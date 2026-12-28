@@ -45,16 +45,27 @@ $server = Start-Process python -PassThru -WindowStyle Hidden -ArgumentList `
 $parent = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-Command", "Start-Sleep 8"
 try {
   Start-Sleep 3
+  # Stands in for a second Dolphin that is closed a few seconds after the update started. A running
+  # program can't be written to, but it can be read, and that is what this does to the file.
+  $locked = [IO.File]::Open((Join-Path $install "Dolphin.exe"), "Open", "Read", "Read, Delete")
   $log = Join-Path $work "Updater.log"
   $updater = Start-Process (Join-Path $install "Updater.exe") -PassThru -ArgumentList `
     "`"--package-url=http://127.0.0.1:8765/$($zipFile.Name)`"", "`"--package-sha256=$sha`"",
     "`"--install-base-path=$install`"", "`"--log-file=$log`"", "`"--parent-pid=$($parent.Id)`""
   $null = $updater.Handle   # keeps the exit code available
+  # Nothing may be replaced while the file is in use. The updater asks the user after 15 seconds, so
+  # this has to be over by then.
+  $parent.WaitForExit()
+  Start-Sleep 6
+  if ($updater.HasExited) { throw "The updater didn't wait for Dolphin.exe" }
+  if (!(Get-Content (Join-Path $install $changed[2]) -Raw).EndsWith("old")) { throw "The updater replaced files while Dolphin.exe was in use" }
+  $locked.Dispose()
   if (!$updater.WaitForExit(180000)) { $updater.Kill(); Get-Content $log; throw "The updater did not finish" }
   Get-Content $log
   if ($updater.ExitCode -ne 0) { throw "The updater failed with $($updater.ExitCode)" }
-  if (!$parent.HasExited) { throw "The updater did not wait for Dolphin" }
+  if ((Get-Content $log -Raw) -notmatch "Dolphin.exe is in use") { throw "The updater didn't notice that Dolphin.exe is in use" }
 } finally {
+  if ($locked) { $locked.Dispose() }
   Stop-Process $server.Id -ErrorAction Ignore
 }
 
