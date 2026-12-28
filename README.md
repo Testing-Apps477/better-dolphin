@@ -3,7 +3,7 @@
 Current Dolphin plus a small set of changes, kept as patches in `patches/`.
 
 - **Build:** GitHub builds a Windows version whenever the patches change and publishes it under **Releases**. Download the zip once, extract it and run `Dolphin.exe`.
-- **Updating:** in Dolphin, use *Help > Check for Updates*. It downloads the newest build from Releases, installs it and restarts Dolphin. The same button is in *Settings > General*. Your settings, saves and texture packs are kept.
+- **Updating:** in Dolphin, use *Help > Check for Updates*. It downloads the newest build from Releases, installs it and restarts Dolphin. The same button is in *Settings > General*. Your settings, saves and texture packs are kept. If another Dolphin window is still open, the updater asks you to close it first.
 - **Official Dolphin releases:** *Help > Check for Official Dolphin Release* only tells you whether there is one that this version doesn't include yet. It never installs it, because that would replace this version.
 
 ## Adding a new official release
@@ -52,6 +52,15 @@ Each game has 999 save state slots. Existing save states keep working. Every sta
 *Emulation > Empty Save State Slots* shows how much space the save states of the selected or running game take up, and deletes them after asking. It's also in the menu that opens when you right-click a game. Saves made inside the game are not touched.
 
 Save states keep working when this version is updated, as long as it stays on the same official release (`DOLPHIN_VERSION`). A newer official release can make them unusable, because Dolphin itself changes their format. Patches must not add anything to save states.
+
+### Achievements
+
+*Tools > Achievements > Notifications* sets how achievements show up in the game. The previews need a running game, the sounds can be tested any time.
+
+- **Achievement Unlocked:** a popup with the badge, name, description and points. Position, size, opacity, duration and color can be changed.
+- **Set Completed:** a large card for finishing all achievements of a set, with your points and time played. It also appears for subsets. A, B, X or Y closes it early.
+- **Sounds:** both have their own sound and volume. *Choose MP3 or WAV* takes any file of these types, of which the first 20 seconds are played. The file is played from where it is, so don't move it.
+- **Trackers:** at the bottom right, the badge of an achievement that is being tracked flashes with its name, then only the badge stays until the attempt ends. Achievements that count something show their progress for a moment. Only achievements that their author marked as a challenge, or that count something, tell Dolphin that they are being tracked.
 
 ### Settings file
 
