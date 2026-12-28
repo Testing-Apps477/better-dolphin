@@ -67,22 +67,22 @@ Save states keep working when this version is updated, as long as it stays on th
 
 ### Guide
 
-*Super Mario Sunshine* has a guide to its 148 achievements, which shows in a corner of the game. It follows what you do in the game and has four pages:
+*Super Mario Sunshine* has a guide to its 148 achievements, which shows in a corner of the game and looks like the game's own Guide Book. It follows what you do in the game and has four pages:
 
 1. What you can do now, in this episode or area
-2. What is left to collect in the area, and what its other episodes are needed for
+2. What you have collected in the area, what is left there, and what its other episodes are needed for
 3. The achievements that can be missed
-4. A map of the Blue Coins near you. A ring is a coin that has to be uncovered first, and a small arrow means higher up or lower down.
+4. A map of the Blue Coins near you. A pale one has to be uncovered first.
 
 On a keyboard, Ctrl+G shows or hides it, Ctrl+N turns the page, Ctrl+J scrolls, and Ctrl+H shows hints and story spoilers. For a gamepad, see *Hotkeys* above. All of them can be changed under *General* in the hotkeys. *Guide* in the quick menu has the same functions, and sets the corner, size and opacity.
 
 When you arrive somewhere with an achievement that you could miss there, a warning shows for a moment, even if the guide is hidden. What you have earned is only known while you are signed in to RetroAchievements.
 
-**On a second display:** turn on *Use a Second Display* in *Guide* in the quick menu. While a display is connected that the game isn't on, the guide fills it, and moves back into the game when that display is gone. Warnings, popups and trackers stay with the game. Tap an achievement for its hint. The game keeps getting your controller's input while you do. With several displays, it uses the one that was connected last, or the one you choose.
+**On a second display:** turn on *Use a Second Display* in *Guide* in the quick menu. While a display is connected that the game isn't on, the guide fills it, and moves back into the game when that display is gone. Warnings, popups and trackers stay with the game. It has a map of the island with what you have earned in each area. Tap an area to see its achievements, and tap an achievement for its hint. The game keeps getting your controller's input while you do. With several displays, it uses the one that was connected last, or the one you choose.
 
 For a tablet that streams from this PC with Apollo and Artemis, use Apollo's virtual display, and set Windows to *Extend* (Windows key + P), not *Duplicate*. If the virtual display becomes the main one, choose your monitor as the main display in the display settings of Windows. Apollo removes the virtual display once the streamed app is quit, so the guide may stay there if you only disconnect. *Use a Second Display* brings it back at any time.
 
-The guides are the files in `Sys/Guides`. Each game also needs code in Dolphin that reads its progress.
+The guides are the files in `Sys/Guides`: a `.json` file with the texts and colors of each game, and a directory with its pictures. The pictures were drawn for this guide, and none are from the game. Each game also needs code in Dolphin that reads its progress.
 
 ### Settings file
 
