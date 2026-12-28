@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 20:34:23 +0000
+Subject: [PATCH] DolphinQt: Show the guide on a second display with the dark
+ style
+
+The style sheet of the dark style gives every plain widget a background.
+The one that draws the frame is above the map and the list, so it covered
+both. Also, only count the achievements that the guide has, because the
+bonus set of a game may be loaded too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPpTMAj8YfeE7PXYG5v
+---
+ Source/Core/Core/GameGuide.cpp         | 6 +++---
+ Source/Core/DolphinQt/GuideDisplay.cpp | 2 ++
+ 2 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/Source/Core/Core/GameGuide.cpp b/Source/Core/Core/GameGuide.cpp
+index c181c87..1f33d0c 100644
+--- a/Source/Core/Core/GameGuide.cpp
++++ b/Source/Core/Core/GameGuide.cpp
+@@ -398,9 +398,9 @@ std::shared_ptr<const Content> CreateContent()
+   content->maps = s_guide.maps;
+   content->page_names = s_guide.page_names;
+   content->has_earned = !s_earned.empty();
+-  content->total = static_cast<u32>(s_earned.empty() ? s_guide.entries.size() : s_earned.size());
+-  content->earned =
+-      static_cast<u32>(std::ranges::count_if(s_earned, [](const auto& it) { return it.second; }));
++  // Other sets of achievements may be loaded too, such as one for bonus achievements.
++  content->total = static_cast<u32>(s_guide.entries.size());
++  content->earned = static_cast<u32>(std::ranges::count_if(s_guide.entries, IsEarned));
+   if (!s_state.is_playing)
+   {
+     content->area = "Guide";
+diff --git a/Source/Core/DolphinQt/GuideDisplay.cpp b/Source/Core/DolphinQt/GuideDisplay.cpp
+index e7f0d85..b516b9e 100644
+--- a/Source/Core/DolphinQt/GuideDisplay.cpp
++++ b/Source/Core/DolphinQt/GuideDisplay.cpp
+@@ -1219,8 +1219,10 @@ void GuideDisplay::ToggleHints()
+ void GuideDisplay::UpdateContent()
+ {
+   const GuidePainter guide{.unit = GetUnit(m_shown_geometry.size()), .style = m_content->style};
++  // The style of Dolphin's other windows may give widgets a background, which would cover the page.
+   // The size of what is set by a style sheet can't be a fraction.
+   const QString style_sheet = QStringLiteral(R"(
++QWidget { background: transparent; }
+ #GuideDisplay { background: %1; }
+ QScrollArea { background: %2; }
+ QScrollBar:vertical { background: %2; width: %4px; }
+-- 
+2.43.0
+
