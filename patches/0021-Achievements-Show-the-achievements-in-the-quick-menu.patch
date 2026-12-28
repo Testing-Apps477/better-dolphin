@@ -1,0 +1,2821 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 23:15:15 +0000
+Subject: [PATCH] =?UTF-8?q?=F0=9F=A4=96=20Achievements:=20Show=20the=20ach?=
+ =?UTF-8?q?ievements=20in=20the=20quick=20menu?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The achievements hotkey left the game for a window of Dolphin. It now opens
+a list over the paused game, which is also in the quick menu. It has the
+sets, progress and dates, and the settings of the popups, sounds and
+trackers, with previews. Sounds can be chosen from Load/Sounds.
+
+Without a running game, and during NetPlay, the hotkey still opens the
+window.
+
+The text messages for signing in, starting a game and errors are popups in
+the style of the others now. Losing the connection shows one, too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPrFJC4hwf3DNmzpxFi
+---
+ Source/Core/Core/AchievementManager.cpp       | 123 +++-
+ Source/Core/Core/AchievementManager.h         |   4 +
+ .../Core/Core/Config/AchievementSettings.cpp  |   2 +
+ Source/Core/Core/Config/AchievementSettings.h |   1 +
+ .../AchievementNotificationsWidget.cpp        |   5 +
+ Source/Core/DolphinQt/HotkeyScheduler.cpp     |  48 +-
+ Source/Core/VideoCommon/AchievementCanvas.h   | 258 ++++++++
+ Source/Core/VideoCommon/AchievementList.cpp   | 609 ++++++++++++++++++
+ Source/Core/VideoCommon/AchievementList.h     |  82 +++
+ .../Core/VideoCommon/AchievementOverlay.cpp   | 334 +++-------
+ Source/Core/VideoCommon/AchievementOverlay.h  |  13 +
+ Source/Core/VideoCommon/CMakeLists.txt        |   3 +
+ Source/Core/VideoCommon/OnScreenUI.cpp        |   7 +-
+ Source/Core/VideoCommon/QuickMenu.cpp         | 538 ++++++++++++++--
+ Source/Core/VideoCommon/QuickMenu.h           |  13 +-
+ 15 files changed, 1722 insertions(+), 318 deletions(-)
+ create mode 100644 Source/Core/VideoCommon/AchievementCanvas.h
+ create mode 100644 Source/Core/VideoCommon/AchievementList.cpp
+ create mode 100644 Source/Core/VideoCommon/AchievementList.h
+
+diff --git a/Source/Core/Core/AchievementManager.cpp b/Source/Core/Core/AchievementManager.cpp
+index a72cbc5..c24ea25 100644
+--- a/Source/Core/Core/AchievementManager.cpp
++++ b/Source/Core/Core/AchievementManager.cpp
+@@ -517,6 +517,30 @@ void AchievementManager::FetchGameBadges()
+              },
+              {.game_icon = true});
+ 
++  rc_client_subset_list_t* subset_list;
++  {
++    std::lock_guard lg{m_lock};
++    subset_list = rc_client_create_subset_list(m_client);
++  }
++  // The first one is the main set, which has the badge of the game.
++  for (u32 i = 1; subset_list && i < subset_list->num_subsets; ++i)
++  {
++    const u32 subset_id = subset_list->subsets[i]->id;
++    Badge* badge;
++    {
++      std::lock_guard lg{m_lock};
++      badge = &m_subset_badges[subset_id];
++    }
++    FetchBadge(badge, RC_IMAGE_TYPE_GAME,
++               [subset_id](const AchievementManager& manager) {
++                 auto* subset = rc_client_get_subset_info(manager.m_client, subset_id);
++                 return std::string(subset ? subset->badge_name : "");
++               },
++               {.game_icon = true});
++  }
++  if (subset_list)
++    rc_client_destroy_subset_list(subset_list);
++
+   if (!rc_client_has_achievements(m_client))
+     return;
+ 
+@@ -873,6 +897,12 @@ const AchievementManager::Badge& AchievementManager::GetAchievementBadge(Achieve
+              (locked ? m_default_locked_badge : m_default_unlocked_badge);
+ }
+ 
++const AchievementManager::Badge& AchievementManager::GetSubsetBadge(u32 subset_id) const
++{
++  const auto it = m_subset_badges.find(subset_id);
++  return it != m_subset_badges.end() && !it->second.data.empty() ? it->second : GetGameBadge();
++}
++
+ const AchievementManager::LeaderboardStatus*
+ AchievementManager::GetLeaderboardInfo(AchievementId leaderboard_id)
+ {
+@@ -988,6 +1018,7 @@ void AchievementManager::CloseGame()
+     m_game_badge.data.clear();
+     m_unlocked_badges.clear();
+     m_locked_badges.clear();
++    m_subset_badges.clear();
+     m_leaderboard_map.clear();
+     m_rich_presence.fill('\0');
+     m_system.store(nullptr, std::memory_order_release);
+@@ -1249,20 +1280,21 @@ void AchievementManager::LoadGameCallback(int result, const char* error_message,
+   if (result == RC_API_FAILURE)
+   {
+     WARN_LOG_FMT(ACHIEVEMENTS, "Load data request rejected for old Dolphin version.");
+-    OSD::AddMessage("RetroAchievements no longer supports this version of Dolphin.",
+-                    OSD::Duration::VERY_LONG, OSD::Color::RED);
+-    OSD::AddMessage("Please update Dolphin to a newer version.", OSD::Duration::VERY_LONG,
+-                    OSD::Color::RED);
++    AchievementOverlay::ShowNote(
++        {.title = "RetroAchievements no longer supports this version of Dolphin",
++         .text = "Please update Dolphin.",
++         .seconds = 8.0f,
++         .is_important = true});
+     return;
+   }
+   if (result == RC_LOGIN_REQUIRED || result == RC_INVALID_CREDENTIALS || result == RC_EXPIRED_TOKEN)
+   {
+     WARN_LOG_FMT(ACHIEVEMENTS, "Invalid/expired RetroAchievements API token.");
+-    OSD::AddMessage(
+-        "You have been logged out from RetroAchievements due to invalid/expired credentials.",
+-        OSD::Duration::VERY_LONG, OSD::Color::RED);
+-    OSD::AddMessage("Please close the game to log back in before continuing.",
+-                    OSD::Duration::VERY_LONG, OSD::Color::RED);
++    AchievementOverlay::ShowNote({.title = "You have been logged out",
++                                  .text = "Close the game and log in again under Tools > "
++                                          "Achievements before you continue.",
++                                  .seconds = 8.0f,
++                                  .is_important = true});
+     Config::SetBaseOrCurrent(Config::RA_API_TOKEN, "");
+     instance.update_event.Trigger(UpdatedItems{.failed_login_code = result});
+     return;
+@@ -1274,12 +1306,16 @@ void AchievementManager::LoadGameCallback(int result, const char* error_message,
+     if (!game)
+     {
+       ERROR_LOG_FMT(ACHIEVEMENTS, "Failed to retrieve game information from client.");
+-      OSD::AddMessage("Failed to load achievements for this title.", OSD::Duration::VERY_LONG,
+-                      OSD::Color::RED);
++      AchievementOverlay::ShowNote(
++          {.title = "Failed to load the achievements of this game", .is_important = true});
+     }
+     else
+     {
+       INFO_LOG_FMT(ACHIEVEMENTS, "Loaded data for game ID {}.", game->id);
++      // The welcome message follows once the badge of the game is there.
++      AchievementOverlay::ShowNote({.title = "Signed in",
++                                    .text = std::string(instance.GetPlayerDisplayName()),
++                                    .seconds = 2.8f});
+       instance.m_display_welcome_message = true;
+       instance.PlayAudioCue(SoundType::Info);
+     }
+@@ -1287,8 +1323,20 @@ void AchievementManager::LoadGameCallback(int result, const char* error_message,
+   else
+   {
+     WARN_LOG_FMT(ACHIEVEMENTS, "Failed to load data for current game.");
+-    OSD::AddMessage("Achievements are not supported for this title.", OSD::Duration::VERY_LONG,
+-                    OSD::Color::RED);
++    if (result == RC_NO_GAME_LOADED)
++    {
++      AchievementOverlay::ShowNote(
++          {.title = "This game isn't recognized, so achievements are off",
++           .text = "Modified games and uncommon versions usually aren't supported.",
++           .seconds = 5.0f});
++    }
++    else
++    {
++      AchievementOverlay::ShowNote({.title = "Failed to load the achievements of this game",
++                                    .text = error_message ? error_message : rc_error_str(result),
++                                    .seconds = 5.0f,
++                                    .is_important = true});
++    }
+   }
+ 
+   if (game == nullptr)
+@@ -1343,35 +1391,26 @@ void AchievementManager::DisplayWelcomeMessage()
+ {
+   std::lock_guard lg{m_lock};
+   m_display_welcome_message = false;
+-  const u32 color =
+-      rc_client_get_hardcore_enabled(m_client) ? OSD::Color::YELLOW : OSD::Color::CYAN;
+-
+-  OSD::AddMessage("", OSD::Duration::VERY_LONG, OSD::Color::GREEN, &GetGameBadge());
+-  auto info = rc_client_get_game_info(m_client);
++  const auto* const info = rc_client_get_game_info(m_client);
+   if (!info)
+   {
+     ERROR_LOG_FMT(ACHIEVEMENTS, "Attempting to welcome player to game not running.");
+     return;
+   }
+-  OSD::AddMessage(info->title, OSD::Duration::VERY_LONG, OSD::Color::GREEN);
+   rc_client_user_game_summary_t summary;
+   rc_client_get_user_game_summary(m_client, &summary);
+-  OSD::AddMessage(fmt::format("You have {}/{} achievements worth {}/{} points",
+-                              summary.num_unlocked_achievements, summary.num_core_achievements,
+-                              summary.points_unlocked, summary.points_core),
+-                  OSD::Duration::VERY_LONG, color);
+-  if (summary.num_unsupported_achievements > 0)
++
++  std::string text = "No achievements for this game";
++  if (summary.num_core_achievements != 0)
+   {
+-    OSD::AddMessage(
+-        fmt::format("{} achievements unsupported", summary.num_unsupported_achievements),
+-        OSD::Duration::VERY_LONG, OSD::Color::RED);
++    text = fmt::format("{} of {} achievements unlocked{}", summary.num_unlocked_achievements,
++                       summary.num_core_achievements,
++                       rc_client_get_hardcore_enabled(m_client) ? ", hardcore" : "");
+   }
+-  OSD::AddMessage(
+-      fmt::format("Hardcore mode is {}", rc_client_get_hardcore_enabled(m_client) ? "ON" : "OFF"),
+-      OSD::Duration::VERY_LONG, color);
+-  OSD::AddMessage(fmt::format("Leaderboard submissions are {}",
+-                              rc_client_get_hardcore_enabled(m_client) ? "ON" : "OFF"),
+-                  OSD::Duration::VERY_LONG, color);
++  if (summary.num_unsupported_achievements > 0)
++    text += fmt::format(", {} not supported", summary.num_unsupported_achievements);
++  AchievementOverlay::ShowNote(
++      {.title = info->title ? info->title : "", .text = std::move(text), .badge = GetGameBadge()});
+ }
+ 
+ void AchievementManager::HandleAchievementTriggeredEvent(const rc_client_event_t* client_event)
+@@ -1533,7 +1572,9 @@ void AchievementManager::HandleSetCompletedEvent(const rc_client_event_t* client
+       .game_title = game_info->title ? game_info->title : "",
+       .player_name = user_info->display_name ? user_info->display_name : "",
+       .time_played = TimePlayed().GetTimePlayed(SConfig::GetInstance().GetGameID()),
+-      .badge = GetInstance().GetGameBadge(),
++      .badge = client_event->type == RC_CLIENT_EVENT_SUBSET_COMPLETED && client_event->subset ?
++                   GetInstance().GetSubsetBadge(client_event->subset->id) :
++                   GetInstance().GetGameBadge(),
+   };
+   rc_client_user_game_summary_t summary{};
+   if (client_event->subset)
+@@ -1558,6 +1599,16 @@ void AchievementManager::HandleServerErrorEvent(const rc_client_event_t* client_
+ {
+   ERROR_LOG_FMT(ACHIEVEMENTS, "RetroAchievements server error: {} {}",
+                 client_event->server_error->api, client_event->server_error->error_message);
++  const char* const message = client_event->server_error->error_message;
++  AchievementOverlay::ShowNote({.title = message ? message : "The server had a problem"});
++}
++
++void AchievementManager::HandleConnectionEvent(const rc_client_event_t* client_event)
++{
++  if (client_event->type == RC_CLIENT_EVENT_DISCONNECTED)
++    AchievementOverlay::ShowNote({.title = "Offline, unlocks will be sent later"});
++  else
++    AchievementOverlay::ShowNote({.title = "Back online", .seconds = 2.5f});
+ }
+ 
+ void AchievementManager::Request(const rc_api_request_t* request,
+@@ -1760,6 +1811,10 @@ void AchievementManager::EventHandler(const rc_client_event_t* event, rc_client_
+   case RC_CLIENT_EVENT_SERVER_ERROR:
+     HandleServerErrorEvent(event);
+     break;
++  case RC_CLIENT_EVENT_DISCONNECTED:
++  case RC_CLIENT_EVENT_RECONNECTED:
++    HandleConnectionEvent(event);
++    break;
+   default:
+     INFO_LOG_FMT(ACHIEVEMENTS, "Event triggered of unhandled type {}", event->type);
+     break;
+diff --git a/Source/Core/Core/AchievementManager.h b/Source/Core/Core/AchievementManager.h
+index 1ad2555..d573780 100644
+--- a/Source/Core/Core/AchievementManager.h
++++ b/Source/Core/Core/AchievementManager.h
+@@ -172,6 +172,8 @@ public:
+   rc_client_t* GetClient();
+   const Badge& GetGameBadge() const;
+   const Badge& GetAchievementBadge(AchievementId id, bool locked) const;
++  // The badge of the game, if the subset has none of its own.
++  const Badge& GetSubsetBadge(u32 subset_id) const;
+   const LeaderboardStatus* GetLeaderboardInfo(AchievementId leaderboard_id);
+   RichPresence GetRichPresence() const;
+   bool AreChallengesUpdated() const;
+@@ -262,6 +264,7 @@ private:
+   static void HandleSetCompletedEvent(const rc_client_event_t* client_event, rc_client_t* client);
+   static void HandleResetEvent(const rc_client_event_t* client_event);
+   static void HandleServerErrorEvent(const rc_client_event_t* client_event);
++  static void HandleConnectionEvent(const rc_client_event_t* client_event);
+ 
+   static void Request(const rc_api_request_t* request, rc_client_server_callback_t callback,
+                       void* callback_data, rc_client_t* client);
+@@ -314,6 +317,7 @@ private:
+   bool m_display_welcome_message = false;
+   std::unordered_map<AchievementId, Badge> m_unlocked_badges;
+   std::unordered_map<AchievementId, Badge> m_locked_badges;
++  std::unordered_map<u32, Badge> m_subset_badges;
+   RichPresence m_rich_presence;
+   std::chrono::steady_clock::time_point m_last_rp_time = std::chrono::steady_clock::now();
+ 
+diff --git a/Source/Core/Core/Config/AchievementSettings.cpp b/Source/Core/Core/Config/AchievementSettings.cpp
+index 11267d7..b663d81 100644
+--- a/Source/Core/Core/Config/AchievementSettings.cpp
++++ b/Source/Core/Core/Config/AchievementSettings.cpp
+@@ -65,6 +65,8 @@ const Info<std::string> RA_SET_COMPLETE_SOUND_FILE{
+ const Info<int> RA_SET_COMPLETE_SOUND_VOLUME{
+     {System::Achievements, "Notifications", "SetCompleteSoundVolume"}, 100};
+ const Info<int> RA_TRACKER_SIZE{{System::Achievements, "Notifications", "TrackerSize"}, 100};
++const Info<bool> RA_MESSAGE_POPUPS_ENABLED{{System::Achievements, "Notifications", "MessagePopups"},
++                                           true};
+ 
+ const Info<int> RA_RICH_PRESENCE_INTERVAL{
+     {System::Achievements, "Achievements", "RichPresenceUpdateInterval"}, 10};
+diff --git a/Source/Core/Core/Config/AchievementSettings.h b/Source/Core/Core/Config/AchievementSettings.h
+index cfa168d..559fd26 100644
+--- a/Source/Core/Core/Config/AchievementSettings.h
++++ b/Source/Core/Core/Config/AchievementSettings.h
+@@ -55,6 +55,7 @@ extern const Info<bool> RA_SET_COMPLETE_SOUND_ENABLED;
+ extern const Info<std::string> RA_SET_COMPLETE_SOUND_FILE;
+ extern const Info<int> RA_SET_COMPLETE_SOUND_VOLUME;
+ extern const Info<int> RA_TRACKER_SIZE;
++extern const Info<bool> RA_MESSAGE_POPUPS_ENABLED;
+ extern const Info<int> RA_RICH_PRESENCE_INTERVAL;
+ }  // namespace Config
+ 
+diff --git a/Source/Core/DolphinQt/Achievements/AchievementNotificationsWidget.cpp b/Source/Core/DolphinQt/Achievements/AchievementNotificationsWidget.cpp
+index 9e95ce3..ad79b75 100644
+--- a/Source/Core/DolphinQt/Achievements/AchievementNotificationsWidget.cpp
++++ b/Source/Core/DolphinQt/Achievements/AchievementNotificationsWidget.cpp
+@@ -50,6 +50,11 @@ void AchievementNotificationsWidget::CreateLayout()
+   layout->addWidget(CreateUnlockGroup());
+   layout->addWidget(CreateSetCompleteGroup());
+   layout->addWidget(CreateTrackerGroup());
++  auto* const messages =
++      new ConfigBool(tr("Show Sign-In and Game Messages"), Config::RA_MESSAGE_POPUPS_ENABLED);
++  messages->SetDescription(tr("Shows a popup when a game starts, with your name and how many of "
++                              "its achievements you have, and when the connection is lost."));
++  layout->addWidget(messages);
+   layout->setAlignment(Qt::AlignTop);
+   setLayout(layout);
+ }
+diff --git a/Source/Core/DolphinQt/HotkeyScheduler.cpp b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+index cf24991..baa5af8 100644
+--- a/Source/Core/DolphinQt/HotkeyScheduler.cpp
++++ b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+@@ -20,6 +20,7 @@
+ #include "Common/Thread.h"
+ 
+ #include "Core/AchievementManager.h"
++#include "Core/Config/AchievementSettings.h"
+ #include "Core/Config/FreeLookSettings.h"
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
+@@ -154,8 +155,10 @@ enum class QuickMenuRequest
+   Paused,
+ };
+ static std::atomic<QuickMenuRequest> s_quick_menu_request = QuickMenuRequest::None;
++// Only used by the hotkey thread
++static QuickMenu::StartPage s_quick_menu_start_page = QuickMenu::StartPage::Main;
+ 
+-static void RequestQuickMenu()
++static void RequestQuickMenu(QuickMenu::StartPage start_page)
+ {
+   if (NetPlay::IsNetPlayRunning())
+   {
+@@ -163,6 +166,7 @@ static void RequestQuickMenu()
+     return;
+   }
+ 
++  s_quick_menu_start_page = start_page;
+   s_quick_menu_request = QuickMenuRequest::Pausing;
+   Core::QueueHostJob([](Core::System& system) {
+     // This is refused in some cases, such as when pausing too often in hardcore mode.
+@@ -192,6 +196,16 @@ static void CloseQuickMenuAndResume(void (*before_resuming)(Core::System&) = nul
+   });
+ }
+ 
++// Both of these open the menu, and close it again.
++static bool IsQuickMenuHotkey(bool held)
++{
++  bool is_pressed = IsHotkey(HK_QUICK_MENU, held);
++#ifdef USE_RETRO_ACHIEVEMENTS
++  is_pressed |= IsHotkey(HK_OPEN_ACHIEVEMENTS, held);
++#endif  // USE_RETRO_ACHIEVEMENTS
++  return is_pressed;
++}
++
+ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+ {
+   using Clock = std::chrono::steady_clock;
+@@ -205,18 +219,32 @@ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+   // button also opens an overlay. That isn't a second press, which would close the menu again.
+   constexpr auto MIN_RELEASE_TIME = std::chrono::milliseconds{150};
+   const bool was_released = Clock::now() - s_last_held >= MIN_RELEASE_TIME;
+-  const bool toggled = IsHotkey(HK_QUICK_MENU) && was_released;
+-  if (!accept_input || IsHotkey(HK_QUICK_MENU, true))
++  bool toggled = IsHotkey(HK_QUICK_MENU) && was_released;
++  auto start_page = QuickMenu::StartPage::Main;
++#ifdef USE_RETRO_ACHIEVEMENTS
++  // Without a running game, and during NetPlay, this opens Dolphin's window instead.
++  const Core::State game_state = Core::GetState(system);
++  if ((game_state == Core::State::Running || game_state == Core::State::Paused) &&
++      !NetPlay::IsNetPlayRunning() && IsHotkey(HK_OPEN_ACHIEVEMENTS) && was_released)
++  {
++    toggled = true;
++    start_page = QuickMenu::StartPage::Achievements;
++  }
++#endif  // USE_RETRO_ACHIEVEMENTS
++  if (!accept_input || IsQuickMenuHotkey(true))
+     s_last_held = Clock::now();
+ 
+   const u32 held = accept_input ? QuickMenu::GetHeldButtons(system) : 0;
++  bool closes_popup = false;
+ 
+ #ifdef USE_RETRO_ACHIEVEMENTS
+   // The main buttons close the large popup for a completed set.
+   constexpr u32 CLOSE_BUTTONS = QuickMenu::BUTTON_CONFIRM | QuickMenu::BUTTON_BACK |
+                                 QuickMenu::BUTTON_FAVORITE | QuickMenu::BUTTON_MOVE;
+   static u32 s_previously_held = 0;
+-  if ((held & ~s_previously_held & CLOSE_BUTTONS) != 0 && AchievementOverlay::CanCloseSetComplete())
++  closes_popup =
++      (held & ~s_previously_held & CLOSE_BUTTONS) != 0 && AchievementOverlay::CanCloseSetComplete();
++  if (closes_popup)
+     AchievementOverlay::CloseSetComplete();
+   s_previously_held = held;
+ #endif  // USE_RETRO_ACHIEVEMENTS
+@@ -228,6 +256,10 @@ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+   // Windows that show the cheats have to load them again, or they would undo the changes.
+   if (QuickMenu::TakeCheatListChanged())
+     emit Settings::Instance().CheatListChanged();
++#ifdef USE_RETRO_ACHIEVEMENTS
++  if (QuickMenu::TakeHardcoreModeChanged())
++    emit Settings::Instance().HardcoreModeChanged(Config::Get(Config::RA_HARDCORE_ENABLED));
++#endif  // USE_RETRO_ACHIEVEMENTS
+ 
+   // The game was resumed or stopped by something else.
+   if (QuickMenu::IsOpen() && state != Core::State::Paused)
+@@ -237,7 +269,7 @@ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+   {
+     if (QuickMenu::IsGameInputBlocked())
+     {
+-      const bool still_held = IsHotkey(HK_QUICK_MENU, true) ||
++      const bool still_held = IsQuickMenuHotkey(true) ||
+                               (held & (QuickMenu::BUTTON_CONFIRM | QuickMenu::BUTTON_BACK)) != 0;
+       if (!still_held || Clock::now() >= s_unblock_time)
+         QuickMenu::SetGameInputBlocked(false);
+@@ -252,7 +284,7 @@ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+     if (request == QuickMenuRequest::None)
+     {
+       if (toggled)
+-        RequestQuickMenu();
++        RequestQuickMenu(start_page);
+       return false;
+     }
+ 
+@@ -262,7 +294,7 @@ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+     s_quick_menu_request = QuickMenuRequest::None;
+     if (state != Core::State::Paused)
+       return false;
+-    QuickMenu::Open(held);
++    QuickMenu::Open(held, s_quick_menu_start_page);
+     s_next_redraw = {};
+   }
+ 
+@@ -274,7 +306,7 @@ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+   s_unblock_time = now + MAX_INPUT_BLOCK;
+ 
+   const QuickMenu::Action action =
+-      toggled ? QuickMenu::Action::Resume : QuickMenu::Update(held, accept_input);
++      toggled ? QuickMenu::Action::Resume : QuickMenu::Update(held, accept_input && !closes_popup);
+   switch (action)
+   {
+   case QuickMenu::Action::None:
+diff --git a/Source/Core/VideoCommon/AchievementCanvas.h b/Source/Core/VideoCommon/AchievementCanvas.h
+new file mode 100644
+index 0000000..f01d527
+--- /dev/null
++++ b/Source/Core/VideoCommon/AchievementCanvas.h
+@@ -0,0 +1,258 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#ifdef USE_RETRO_ACHIEVEMENTS
++
++#include <algorithm>
++#include <cfloat>
++#include <cmath>
++#include <memory>
++#include <numbers>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include <imgui.h>
++
++#include "Common/CommonTypes.h"
++
++#include "VideoCommon/AbstractGfx.h"
++#include "VideoCommon/AbstractTexture.h"
++#include "VideoCommon/AchievementOverlay.h"
++#include "VideoCommon/RenderState.h"
++#include "VideoCommon/TextureConfig.h"
++
++// The look that everything about achievements has in common. Only for the video thread.
++namespace AchievementOverlay
++{
++inline constexpr u32 INK = 0x241A45;
++inline constexpr u32 PURPLE = 0x5B4B95;
++inline constexpr u32 PURPLE_LIGHT = 0x7B6BB5;
++inline constexpr u32 PURPLE_DARK = 0x3D2F6E;
++inline constexpr u32 YELLOW = 0xF3C234;
++inline constexpr u32 CORAL = 0xF2707A;
++inline constexpr u32 PINK = 0xF25C8A;
++inline constexpr u32 MINT = 0xA8E6B0;
++inline constexpr u32 TEXT = 0xF1EEFB;
++inline constexpr u32 TEXT_SOFT = 0xB3ABD3;
++inline constexpr u32 WHITE = 0xFFFFFF;
++inline constexpr u32 BLACK = 0x000000;
++
++// Loaded by LoadFonts(). They are null if the files are missing.
++inline ImFont* g_title_font = nullptr;
++inline ImFont* g_text_font = nullptr;
++
++inline ImU32 Color(u32 rgb, float alpha = 1.0f)
++{
++  return IM_COL32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF,
++                  static_cast<int>(std::lround(std::clamp(alpha, 0.0f, 1.0f) * 255.0f)));
++}
++
++inline float EaseOut(float t)
++{
++  const float rest = 1.0f - std::clamp(t, 0.0f, 1.0f);
++  return 1.0f - rest * rest * rest;
++}
++
++inline std::unique_ptr<AbstractTexture> CreateTexture(const Picture& picture)
++{
++  if (picture.width == 0 || picture.height == 0 ||
++      picture.data.size() < sizeof(u32) * picture.width * picture.height)
++  {
++    return nullptr;
++  }
++  const TextureConfig config(picture.width, picture.height, 1, 1, 1, AbstractTextureFormat::RGBA8,
++                             0, AbstractTextureType::Texture_2DArray);
++  auto texture = g_gfx->CreateTexture(config, "Achievement badge");
++  if (texture)
++  {
++    texture->Load(0, picture.width, picture.height, picture.width, picture.data.data(),
++                  sizeof(u32) * picture.width * picture.height);
++  }
++  return texture;
++}
++
++// Draws in a unit that is a fixed part of the screen.
++class Canvas
++{
++public:
++  Canvas(ImDrawList* draw_list, float unit) : m_draw_list(draw_list), m_unit(unit) {}
++
++  float Px(float value) const { return std::round(value * m_unit); }
++  float LineHeight(float size) const { return std::round(size * m_unit * 1.3f); }
++  static ImFont* TitleFont() { return g_title_font ? g_title_font : ImGui::GetFont(); }
++  static ImFont* TextFont() { return g_text_font ? g_text_font : ImGui::GetFont(); }
++
++  float TextWidth(ImFont* font, float size, std::string_view text) const
++  {
++    return font
++        ->CalcTextSizeA(FontSize(size), FLT_MAX, 0.0f, text.data(), text.data() + text.size())
++        .x;
++  }
++
++  // Splits the text into lines, the last of which ends in dots if there was more.
++  std::vector<std::string> Wrap(ImFont* font, float size, std::string_view text, float width,
++                                size_t max_lines) const
++  {
++    std::vector<std::string> lines;
++    const char* begin = text.data();
++    const char* const end = begin + text.size();
++    while (begin < end && lines.size() < max_lines)
++    {
++      const char* line_end = font->CalcWordWrapPosition(FontSize(size), begin, end, width);
++      if (line_end == begin)
++        line_end = std::min(begin + GetCharacterSize(*begin), end);
++      const bool is_last = lines.size() + 1 == max_lines;
++      if (is_last && line_end < end)
++      {
++        lines.push_back(Shorten(font, size, std::string(begin, end), width));
++        break;
++      }
++      lines.emplace_back(begin, line_end);
++      begin = line_end;
++      while (begin < end && (*begin == ' ' || *begin == '\n'))
++        ++begin;
++    }
++    return lines;
++  }
++
++  std::string Shorten(ImFont* font, float size, std::string text, float width) const
++  {
++    std::ranges::replace(text, '\n', ' ');
++    if (TextWidth(font, size, text) <= width)
++      return text;
++    while (!text.empty() && TextWidth(font, size, text + "...") > width)
++    {
++      // Don't leave a part of a character behind.
++      while (text.size() > 1 && (static_cast<u8>(text.back()) & 0xC0) == 0x80)
++        text.pop_back();
++      text.pop_back();
++    }
++    while (!text.empty() && text.back() == ' ')
++      text.pop_back();
++    return text + "...";
++  }
++
++  // The position is the top left of a line, in which the text is centered vertically.
++  void Text(ImFont* font, float size, float x, float y, ImU32 color, std::string_view text,
++            const ImVec4* clip = nullptr) const
++  {
++    const float font_size = FontSize(size);
++    m_draw_list->AddText(
++        font, font_size,
++        ImVec2(std::round(x), std::round(y + (LineHeight(size) - font_size) / 2.0f)), color,
++        text.data(), text.data() + text.size(), 0.0f, clip);
++  }
++
++  void CenteredText(ImFont* font, float size, float center, float y, ImU32 color,
++                    std::string_view text) const
++  {
++    Text(font, size, center - TextWidth(font, size, text) / 2.0f, y, color, text);
++  }
++
++  void Fill(const ImVec2& min, const ImVec2& max, ImU32 color) const
++  {
++    m_draw_list->AddRectFilled(min, max, color);
++  }
++
++  void Box(const ImVec2& min, const ImVec2& max, ImU32 fill, ImU32 border, float width) const
++  {
++    const float w = std::max(Px(width), 1.0f);
++    Fill(ImVec2(min.x + w, min.y + w), ImVec2(max.x - w, max.y - w), fill);
++    Fill(min, ImVec2(max.x, min.y + w), border);
++    Fill(ImVec2(min.x, max.y - w), max, border);
++    Fill(ImVec2(min.x, min.y + w), ImVec2(min.x + w, max.y - w), border);
++    Fill(ImVec2(max.x - w, min.y + w), ImVec2(max.x, max.y - w), border);
++  }
++
++  // The size includes the shadow at the bottom right.
++  void Panel(const ImVec2& min, const ImVec2& size, u32 accent, float opacity, float border,
++             float shadow) const
++  {
++    const float s = Px(shadow);
++    const ImVec2 max{min.x + size.x - s, min.y + size.y - s};
++    // Only the part that can be seen, so that it doesn't show through the panel.
++    Fill(ImVec2(max.x, min.y + s), ImVec2(max.x + s, max.y + s), Color(INK, opacity));
++    Fill(ImVec2(min.x + s, max.y), ImVec2(max.x, max.y + s), Color(INK, opacity));
++    Box(min, max, Color(INK, opacity), Color(accent), border);
++  }
++
++  void Image(const AbstractTexture* texture, const ImVec2& min, const ImVec2& max,
++             float alpha = 1.0f) const
++  {
++    if (!texture)
++      return;
++    // Everything else is drawn with point sampling, which looks bad on a resized picture.
++    m_draw_list->AddCallback(
++        [](const ImDrawList*, const ImDrawCmd*) {
++          g_gfx->SetSamplerState(0, RenderState::GetLinearSamplerState());
++        },
++        nullptr);
++    m_draw_list->AddImage(*texture, min, max, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
++                          Color(WHITE, alpha));
++    m_draw_list->AddCallback(
++        [](const ImDrawList*, const ImDrawCmd*) {
++          g_gfx->SetSamplerState(0, RenderState::GetPointSamplerState());
++        },
++        nullptr);
++  }
++
++  void Badge(const AbstractTexture* texture, float x, float y, float size, u32 border,
++             float alpha = 1.0f) const
++  {
++    const ImVec2 min{x, y};
++    const ImVec2 max{x + Px(size), y + Px(size)};
++    const float inset = Px(2.0f);
++    Box(min, max, Color(PURPLE_DARK), Color(border), 2.0f);
++    Image(texture, ImVec2(min.x + inset, min.y + inset), ImVec2(max.x - inset, max.y - inset),
++          alpha);
++  }
++
++  void Star(const ImVec2& center, float radius, ImU32 color) const
++  {
++    // Fonts don't always have a star.
++    for (int i = 0; i < 10; ++i)
++    {
++      const float angle = std::numbers::pi_v<float> * (0.2f * i - 0.5f);
++      const float distance = i % 2 == 0 ? radius : radius * 0.45f;
++      m_draw_list->PathLineTo(
++          ImVec2(center.x + std::cos(angle) * distance, center.y + std::sin(angle) * distance));
++    }
++    m_draw_list->PathFillConcave(color);
++  }
++
++  void Check(const ImVec2& center, float size, ImU32 color) const
++  {
++    // Fonts don't always have a check mark either.
++    m_draw_list->PathLineTo(ImVec2(center.x - size * 0.5f, center.y));
++    m_draw_list->PathLineTo(ImVec2(center.x - size * 0.15f, center.y + size * 0.35f));
++    m_draw_list->PathLineTo(ImVec2(center.x + size * 0.5f, center.y - size * 0.35f));
++    m_draw_list->PathStroke(color, 0, std::max(size * 0.22f, 1.0f));
++  }
++
++  void ProgressBar(const ImVec2& min, const ImVec2& max, float part, u32 border,
++                   float border_width) const
++  {
++    Box(min, max, Color(PURPLE_DARK), Color(border), border_width);
++    const float w = std::max(Px(border_width), 1.0f);
++    const float filled = std::round((max.x - min.x - 2.0f * w) * std::clamp(part, 0.0f, 1.0f));
++    Fill(ImVec2(min.x + w, min.y + w), ImVec2(min.x + w + filled, max.y - w), Color(MINT));
++  }
++
++private:
++  float FontSize(float size) const { return std::max(std::round(size * m_unit), 6.0f); }
++
++  static int GetCharacterSize(char first_byte)
++  {
++    const u8 value = static_cast<u8>(first_byte);
++    return value < 0x80 ? 1 : value < 0xE0 ? 2 : value < 0xF0 ? 3 : 4;
++  }
++
++  ImDrawList* m_draw_list;
++  float m_unit;
++};
++}  // namespace AchievementOverlay
++
++#endif  // USE_RETRO_ACHIEVEMENTS
+diff --git a/Source/Core/VideoCommon/AchievementList.cpp b/Source/Core/VideoCommon/AchievementList.cpp
+new file mode 100644
+index 0000000..f33e159
+--- /dev/null
++++ b/Source/Core/VideoCommon/AchievementList.cpp
+@@ -0,0 +1,609 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#ifdef USE_RETRO_ACHIEVEMENTS
++
++#include "VideoCommon/AchievementList.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <iterator>
++#include <map>
++#include <mutex>
++#include <string_view>
++#include <utility>
++
++#include <fmt/format.h>
++#include <imgui.h>
++
++#include "Common/Config/Config.h"
++#include "Common/StringUtil.h"
++#include "Common/TimeUtil.h"
++
++#include "Core/AchievementManager.h"
++#include "Core/Config/AchievementSettings.h"
++
++#include "VideoCommon/AbstractTexture.h"
++#include "VideoCommon/AchievementCanvas.h"
++
++namespace AchievementList
++{
++namespace
++{
++using namespace AchievementOverlay;
++
++// All of these are in units of the canvas.
++constexpr float PANEL_WIDTH = 600.0f;
++constexpr float EDGE = 14.0f;
++constexpr float HEADER_BADGE = 56.0f;
++constexpr float ROW_BADGE = 40.0f;
++constexpr float ROW_GAP = 6.0f;
++constexpr float SECTION_GAP = 10.0f;
++constexpr float SECTION_SIZE = 10.0f;
++constexpr float TITLE_SIZE = 13.5f;
++constexpr float DESCRIPTION_SIZE = 11.5f;
++constexpr float PROGRESS_SIZE = 11.0f;
++constexpr float SMALL_SIZE = 10.0f;
++
++struct RowLayout
++{
++  std::vector<std::string> title;
++  std::vector<std::string> description;
++  std::string date;
++  // Relative to the start of the list
++  float top = 0.0f;
++  float height = 0.0f;
++};
++
++struct Layout
++{
++  // What it was made for
++  std::shared_ptr<const List> list;
++  size_t set = 0;
++  std::set<size_t> opened;
++  float width = 0.0f;
++  float unit = 0.0f;
++
++  std::vector<RowLayout> rows;
++  float height = 0.0f;
++};
++
++struct BadgeTexture
++{
++  // Differs once the badge has been downloaded.
++  const AchievementManager::Badge* source = nullptr;
++  std::unique_ptr<AbstractTexture> texture;
++};
++
++// The set, or 0 for an achievement, and the number of the achievement
++using BadgeKey = std::pair<u32, u32>;
++
++// These belong to the video thread.
++Layout s_layout;
++std::map<BadgeKey, BadgeTexture> s_badges;
++float s_scroll = 0.0f;
++
++const AbstractTexture* GetBadge(const BadgeKey& key, const AchievementManager::Badge& badge)
++{
++  BadgeTexture& entry = s_badges[key];
++  if (entry.source != &badge)
++  {
++    entry.source = &badge;
++    entry.texture = CreateTexture(badge);
++  }
++  return entry.texture.get();
++}
++
++std::string ToUpper(std::string text)
++{
++  Common::ToUpper(&text);
++  return text;
++}
++
++std::string GetUnlockDate(const Achievement& achievement)
++{
++  constexpr std::array MONTHS{"JAN", "FEB", "MAR", "APR", "MAY", "JUN",
++                              "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
++  if (!achievement.is_unlocked || achievement.unlock_time == 0)
++    return {};
++  const auto time = Common::LocalTime(achievement.unlock_time);
++  return time ? fmt::format("{} {}", MONTHS[time->tm_mon % 12], time->tm_mday) : std::string{};
++}
++
++bool HasProgress(const Achievement& achievement)
++{
++  return !achievement.is_unlocked && !achievement.progress.empty();
++}
++
++float GetDateWidth(const Canvas& canvas, const std::string& date)
++{
++  constexpr float CHECK_WIDTH = 13.0f;
++  return date.empty() ? 0.0f :
++                        canvas.TextWidth(Canvas::TitleFont(), SMALL_SIZE, date) +
++                            canvas.Px(CHECK_WIDTH + 8.0f);
++}
++
++float GetPointsWidth(const Canvas& canvas, u32 points)
++{
++  return canvas.TextWidth(Canvas::TitleFont(), SMALL_SIZE, fmt::format("{}", points)) +
++         canvas.Px(12.0f);
++}
++
++void UpdateLayout(const Canvas& canvas, const View& view, float width, float unit)
++{
++  if (s_layout.list == view.list && s_layout.set == view.set && s_layout.opened == view.opened &&
++      s_layout.width == width && s_layout.unit == unit)
++  {
++    return;
++  }
++
++  // Another list starts at the top.
++  if (s_layout.list != view.list || s_layout.set != view.set)
++    s_scroll = 0.0f;
++
++  s_layout = {
++      .list = view.list, .set = view.set, .opened = view.opened, .width = width, .unit = unit};
++  const Set& set = view.list->sets[view.set];
++
++  float y = 0.0f;
++  auto section = set.sections.begin();
++  for (size_t i = 0; i < set.achievements.size(); ++i)
++  {
++    const Achievement& achievement = set.achievements[i];
++    if (section != set.sections.end() && section->first_achievement == i)
++    {
++      y += (i == 0 ? 0.0f : canvas.Px(SECTION_GAP)) + canvas.LineHeight(SECTION_SIZE) +
++           canvas.Px(2.0f);
++      ++section;
++    }
++    y += canvas.Px(ROW_GAP);
++
++    const bool is_open = view.opened.contains(i);
++    RowLayout row{.date = GetUnlockDate(achievement), .top = y};
++    const float text_width = width - canvas.Px(10.0f + ROW_BADGE + 10.0f + 8.0f + 10.0f) -
++                             GetDateWidth(canvas, row.date) -
++                             GetPointsWidth(canvas, achievement.points);
++    row.title = canvas.Wrap(Canvas::TextFont(), TITLE_SIZE, achievement.title, text_width,
++                            is_open ? 10 : 1);
++    row.description = canvas.Wrap(Canvas::TextFont(), DESCRIPTION_SIZE, achievement.description,
++                                  text_width, is_open ? 20 : 2);
++    float text_height = canvas.LineHeight(TITLE_SIZE) * row.title.size() +
++                        canvas.LineHeight(DESCRIPTION_SIZE) * row.description.size();
++    if (HasProgress(achievement))
++      text_height += canvas.LineHeight(PROGRESS_SIZE) + canvas.Px(3.0f);
++    row.height = std::max(text_height, canvas.Px(ROW_BADGE)) + canvas.Px(14.0f);
++    y += row.height;
++    s_layout.rows.push_back(std::move(row));
++  }
++  s_layout.height = y;
++}
++
++// Moves the list no further than needed to show the selected row.
++void UpdateScroll(const Canvas& canvas, const Set& set, size_t selected, float visible_height)
++{
++  const RowLayout& row = s_layout.rows[selected];
++  float top = row.top - canvas.Px(ROW_GAP);
++  float bottom = row.top + row.height;
++  // The heading belongs to the first row below it.
++  if (std::ranges::find(set.sections, selected, &Section::first_achievement) != set.sections.end())
++    top -= canvas.LineHeight(SECTION_SIZE) + canvas.Px(2.0f + SECTION_GAP);
++
++  // The rows next to it are shown as well, if there is room for them.
++  const size_t previous = selected == 0 ? 0 : selected - 1;
++  const RowLayout& next = s_layout.rows[std::min(selected + 1, s_layout.rows.size() - 1)];
++  const float next_bottom = next.top + next.height;
++  if (next_bottom - std::min(top, s_layout.rows[previous].top) <= visible_height)
++  {
++    top = std::min(top, s_layout.rows[previous].top);
++    bottom = next_bottom;
++  }
++
++  float target = s_scroll;
++  target = std::max(target, bottom - visible_height);
++  target = std::min(target, top);
++  target = std::clamp(target, 0.0f, std::max(s_layout.height - visible_height, 0.0f));
++
++  const float step = 1.0f - std::exp(-ImGui::GetIO().DeltaTime * 22.0f);
++  s_scroll += (target - s_scroll) * step;
++  if (std::abs(target - s_scroll) < 1.0f)
++    s_scroll = target;
++}
++
++void DrawRow(const Canvas& canvas, const Achievement& achievement, const RowLayout& layout,
++             const ImVec2& min, float width, bool is_selected, const AbstractTexture* badge)
++{
++  ImFont* const title_font = Canvas::TitleFont();
++  ImFont* const text_font = Canvas::TextFont();
++  const ImVec2 max{min.x + width, min.y + layout.height};
++  canvas.Box(min, max, Color(is_selected ? YELLOW : PURPLE_DARK),
++             Color(is_selected ? PINK : PURPLE), 2.0f);
++
++  // On the yellow of the selected row, everything is dark.
++  const auto ink = [is_selected](u32 color) { return Color(is_selected ? INK : color); };
++  const float center = std::round((min.y + max.y) / 2.0f);
++
++  canvas.Badge(badge, min.x + canvas.Px(10.0f), center - std::round(canvas.Px(ROW_BADGE) / 2.0f),
++               ROW_BADGE, TEXT_SOFT, achievement.is_unlocked ? 1.0f : 0.65f);
++
++  float right = max.x - canvas.Px(10.0f);
++  const float points_width = GetPointsWidth(canvas, achievement.points);
++  const float points_height = canvas.LineHeight(SMALL_SIZE) + canvas.Px(4.0f);
++  const ImVec2 points_min{right - points_width, center - std::round(points_height / 2.0f)};
++  canvas.Fill(points_min, ImVec2(right, points_min.y + points_height),
++              ink(achievement.is_unlocked ? YELLOW : PURPLE));
++  canvas.Text(title_font, SMALL_SIZE, points_min.x + canvas.Px(6.0f),
++              points_min.y + canvas.Px(2.0f),
++              Color(is_selected             ? YELLOW :
++                    achievement.is_unlocked ? INK :
++                                              TEXT),
++              fmt::format("{}", achievement.points));
++  right = points_min.x;
++
++  if (!layout.date.empty())
++  {
++    const float date_x =
++        right - canvas.Px(8.0f) - canvas.TextWidth(title_font, SMALL_SIZE, layout.date);
++    canvas.Text(title_font, SMALL_SIZE, date_x,
++                center - std::round(canvas.LineHeight(SMALL_SIZE) / 2.0f), ink(MINT), layout.date);
++    canvas.Check(ImVec2(date_x - canvas.Px(8.0f), center), canvas.Px(8.0f), ink(MINT));
++  }
++
++  const float text_x = min.x + canvas.Px(10.0f + ROW_BADGE + 10.0f);
++  float text_height = canvas.LineHeight(TITLE_SIZE) * layout.title.size() +
++                      canvas.LineHeight(DESCRIPTION_SIZE) * layout.description.size();
++  if (HasProgress(achievement))
++    text_height += canvas.LineHeight(PROGRESS_SIZE) + canvas.Px(3.0f);
++  float y = center - std::round(text_height / 2.0f);
++  for (const std::string& line : layout.title)
++  {
++    canvas.Text(text_font, TITLE_SIZE, text_x, y, ink(achievement.is_unlocked ? TEXT : TEXT_SOFT),
++                line);
++    y += canvas.LineHeight(TITLE_SIZE);
++  }
++  for (const std::string& line : layout.description)
++  {
++    canvas.Text(text_font, DESCRIPTION_SIZE, text_x, y, ink(TEXT_SOFT), line);
++    y += canvas.LineHeight(DESCRIPTION_SIZE);
++  }
++  if (HasProgress(achievement))
++  {
++    y += canvas.Px(3.0f);
++    const float bar_height = canvas.Px(8.0f);
++    const float bar_y = y + std::round((canvas.LineHeight(PROGRESS_SIZE) - bar_height) / 2.0f);
++    const float bar_right = text_x + canvas.Px(110.0f);
++    canvas.ProgressBar(ImVec2(text_x, bar_y), ImVec2(bar_right, bar_y + bar_height),
++                       achievement.percent / 100.0f, TEXT_SOFT, 1.0f);
++    canvas.Text(text_font, PROGRESS_SIZE, bar_right + canvas.Px(6.0f), y, ink(YELLOW),
++                achievement.progress);
++  }
++}
++
++void DrawTabs(const Canvas& canvas, const View& view, float left, float right, float y,
++              float height)
++{
++  // With many sets, only the ones next to the selected one are shown.
++  constexpr size_t MAX_TABS = 4;
++  const auto& sets = view.list->sets;
++  const size_t count = std::min(sets.size(), MAX_TABS);
++  const size_t first = std::min(view.set - std::min(view.set, count / 2), sets.size() - count);
++
++  const float gap = canvas.Px(6.0f);
++  const float width = std::floor((right - left - gap * (count - 1)) / count);
++  for (size_t i = 0; i < count; ++i)
++  {
++    const Set& set = sets[first + i];
++    const bool is_main = first + i == 0;
++    const bool is_on = first + i == view.set;
++    const ImVec2 min{left + i * (width + gap), y};
++    const ImVec2 max{min.x + width, y + height};
++    canvas.Box(min, max, Color(is_on ? YELLOW : PURPLE_DARK), Color(is_on ? PINK : PURPLE), 2.0f);
++
++    const float center = std::round((min.x + max.x) / 2.0f);
++    const std::string_view name = is_main ? "MAIN SET" : "SUBSET";
++    const u32 name_color = is_on ? INK : set.IsComplete() ? MINT : TEXT_SOFT;
++    float text_y = y + canvas.Px(5.0f);
++    canvas.CenteredText(Canvas::TitleFont(), SMALL_SIZE, center, text_y, Color(name_color), name);
++    if (set.IsComplete())
++    {
++      const float name_width = canvas.TextWidth(Canvas::TitleFont(), SMALL_SIZE, name);
++      canvas.Check(ImVec2(center + name_width / 2.0f + canvas.Px(9.0f),
++                          text_y + canvas.LineHeight(SMALL_SIZE) / 2.0f),
++                   canvas.Px(8.0f), Color(name_color));
++    }
++    text_y += canvas.LineHeight(SMALL_SIZE);
++
++    constexpr float COUNT_SIZE = 12.0f;
++    std::string text = fmt::format("{}/{}", set.unlocked, set.total);
++    if (!is_main)
++    {
++      const float room =
++          width - canvas.Px(12.0f) - canvas.TextWidth(Canvas::TextFont(), COUNT_SIZE, " " + text);
++      text = canvas.Shorten(Canvas::TextFont(), COUNT_SIZE, set.title, room) + " " + text;
++    }
++    canvas.CenteredText(Canvas::TextFont(), COUNT_SIZE, center, text_y,
++                        Color(is_on ? INK : TEXT_SOFT), text);
++  }
++}
++}  // namespace
++
++std::shared_ptr<const List> Load()
++{
++  auto list = std::make_shared<List>();
++  auto& manager = AchievementManager::GetInstance();
++  std::lock_guard lock(manager.GetLock());
++  rc_client_t* const client = manager.GetClient();
++
++  if (!Config::Get(Config::RA_ENABLED) || !client)
++  {
++    list->message = "Achievements are turned off. Turn them on in Dolphin, under Tools > "
++                    "Achievements, before you start the game.";
++    return list;
++  }
++  if (!manager.HasAPIToken())
++  {
++    list->message = "You are not signed in to RetroAchievements. Sign in in Dolphin, under Tools > "
++                    "Achievements, before you start the game.";
++    return list;
++  }
++  const rc_client_game_t* const game = rc_client_get_game_info(client);
++  if (!game || game->id == 0)
++  {
++    const int state = rc_client_get_load_game_state(client);
++    const bool is_loading = state != RC_CLIENT_LOAD_GAME_STATE_NONE &&
++                            state != RC_CLIENT_LOAD_GAME_STATE_DONE &&
++                            state != RC_CLIENT_LOAD_GAME_STATE_ABORTED;
++    list->message = is_loading ? "The achievements are still loading. Resume the game for a "
++                                 "moment, then come back." :
++                                 "RetroAchievements doesn't recognize this game. Modified games "
++                                 "and uncommon versions usually aren't supported.";
++    return list;
++  }
++  list->game_title = game->title ? game->title : "";
++
++  if (auto* const subsets = rc_client_create_subset_list(client))
++  {
++    for (u32 i = 0; i < subsets->num_subsets; ++i)
++    {
++      const rc_client_subset_t& subset = *subsets->subsets[i];
++      rc_client_user_game_summary_t summary{};
++      rc_client_get_user_subset_summary(client, subset.id, &summary);
++      list->sets.push_back({.id = subset.id,
++                            .title = subset.title ? subset.title : "",
++                            .total = summary.num_core_achievements,
++                            .unlocked = summary.num_unlocked_achievements,
++                            .points = summary.points_core,
++                            .points_unlocked = summary.points_unlocked});
++    }
++    rc_client_destroy_subset_list(subsets);
++  }
++
++  // In hardcore mode, what was unlocked without it can still be earned.
++  const u8 unlocked_mask = rc_client_get_hardcore_enabled(client) ?
++                               RC_CLIENT_ACHIEVEMENT_UNLOCKED_HARDCORE :
++                               RC_CLIENT_ACHIEVEMENT_UNLOCKED_BOTH;
++  const int category = Config::Get(Config::RA_UNOFFICIAL_ENABLED) ?
++                           RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE_AND_UNOFFICIAL :
++                           RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE;
++  // By set: almost there, locked and unlocked
++  std::vector<std::array<std::vector<Achievement>, 3>> sorted(list->sets.size());
++  auto* const achievements = rc_client_create_achievement_list(
++      client, category, RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_LOCK_STATE);
++  if (achievements && !list->sets.empty())
++  {
++    for (u32 i = 0; i < achievements->num_buckets; ++i)
++    {
++      const rc_client_achievement_bucket_t& bucket = achievements->buckets[i];
++      // This is 0 if there is only one set.
++      const auto set = std::ranges::find(list->sets, bucket.subset_id, &Set::id);
++      const size_t set_index = set == list->sets.end() ? 0 : set - list->sets.begin();
++      for (u32 j = 0; j < bucket.num_achievements; ++j)
++      {
++        const rc_client_achievement_t& info = *bucket.achievements[j];
++        const bool is_unlocked = (info.unlocked & unlocked_mask) != 0;
++        const bool is_active = info.bucket == RC_CLIENT_ACHIEVEMENT_BUCKET_ACTIVE_CHALLENGE;
++        const bool is_almost_there = is_active ||
++                                     info.bucket == RC_CLIENT_ACHIEVEMENT_BUCKET_ALMOST_THERE ||
++                                     info.measured_progress[0] != '\0';
++        sorted[set_index][is_unlocked     ? 2 :
++                          is_almost_there ? 0 :
++                                            1]
++            .push_back({.id = info.id,
++                        .title = info.title ? info.title : "",
++                        .description = info.description ? info.description : "",
++                        .progress = info.measured_progress,
++                        .percent = info.measured_percent,
++                        .points = info.points,
++                        .is_active = is_active,
++                        .is_unlocked = is_unlocked,
++                        .unlock_time = is_unlocked ? info.unlock_time : 0});
++      }
++    }
++  }
++  if (achievements)
++    rc_client_destroy_achievement_list(achievements);
++
++  for (size_t i = 0; i < list->sets.size(); ++i)
++  {
++    std::ranges::stable_sort(sorted[i][0], std::ranges::greater{}, [](const Achievement& x) {
++      return std::pair(x.is_active, x.percent);
++    });
++    // The newest first
++    std::ranges::stable_sort(sorted[i][2], std::ranges::greater{}, &Achievement::unlock_time);
++
++    constexpr std::array NAMES{"Almost there", "Locked", "Unlocked"};
++    Set& set = list->sets[i];
++    for (size_t j = 0; j < NAMES.size(); ++j)
++    {
++      if (sorted[i][j].empty())
++        continue;
++      set.sections.push_back({NAMES[j], set.achievements.size()});
++      std::ranges::move(sorted[i][j], std::back_inserter(set.achievements));
++    }
++  }
++  std::erase_if(list->sets, [](const Set& set) { return set.achievements.empty(); });
++  if (list->sets.empty())
++    list->message = "No achievements for this game";
++  return list;
++}
++
++void Draw(const View& view)
++{
++  ImDrawList* const draw_list = ImGui::GetBackgroundDrawList();
++  const ImVec2 screen = ImGui::GetIO().DisplaySize;
++  const float unit = std::min(screen.y / 720.0f * 1.3f, screen.x / (PANEL_WIDTH + 24.0f));
++  const Canvas canvas(draw_list, unit);
++  ImFont* const title_font = Canvas::TitleFont();
++  ImFont* const text_font = Canvas::TextFont();
++
++  constexpr float SHADOW = 5.0f;
++  constexpr float LABEL_SIZE = 13.0f;
++  constexpr float NAME_SIZE = 15.0f;
++  constexpr float STATS_SIZE = 12.0f;
++  constexpr float MESSAGE_SIZE = 14.0f;
++
++  const Set* const set = view.set < view.list->sets.size() ? &view.list->sets[view.set] : nullptr;
++  const bool has_tabs = view.list->sets.size() > 1;
++  const float width = canvas.Px(PANEL_WIDTH);
++  const float inner_width = width - canvas.Px(EDGE * 2.0f + SHADOW);
++
++  const float header_height = canvas.Px(HEADER_BADGE);
++  const float tab_height =
++      canvas.LineHeight(SMALL_SIZE) + canvas.LineHeight(STATS_SIZE) + canvas.Px(10.0f);
++  const float tabs_height = has_tabs ? tab_height + canvas.Px(12.0f) : 0.0f;
++  const float hint_height = canvas.LineHeight(SMALL_SIZE) + canvas.Px(10.0f);
++  const float other_height =
++      canvas.Px(EDGE * 2.0f + SHADOW) + header_height + tabs_height + canvas.Px(8.0f) + hint_height;
++
++  std::vector<std::string> message;
++  float list_height;
++  if (set)
++  {
++    // The bar on the right needs some room.
++    UpdateLayout(canvas, view, inner_width - canvas.Px(8.0f), unit);
++    list_height = s_layout.height;
++  }
++  else
++  {
++    message = canvas.Wrap(text_font, MESSAGE_SIZE, view.list->message, inner_width, 8);
++    list_height = canvas.LineHeight(MESSAGE_SIZE) * message.size() + canvas.Px(12.0f);
++  }
++  const float max_height = std::round(screen.y * 0.92f);
++  const float visible_height = std::max(std::min(list_height, max_height - other_height), 1.0f);
++  const float height = other_height + visible_height;
++
++  draw_list->AddRectFilled(ImVec2(0.0f, 0.0f), screen, IM_COL32(0, 0, 0, 110));
++  const ImVec2 min{std::round((screen.x - width) / 2.0f), std::round((screen.y - height) / 2.0f)};
++  canvas.Panel(min, ImVec2(width, height), PURPLE_LIGHT, 0.95f, 3.0f, SHADOW);
++  const float left = min.x + canvas.Px(EDGE);
++  const float right = left + inner_width;
++  float y = min.y + canvas.Px(EDGE);
++
++  // This also keeps the badges from changing.
++  auto& manager = AchievementManager::GetInstance();
++  std::lock_guard lock(manager.GetLock());
++
++  // The picture, name and totals of the set
++  const bool is_main = view.set == 0;
++  const u32 set_id = set ? set->id : 0;
++  canvas.Badge(
++      GetBadge({set_id, 0}, is_main ? manager.GetGameBadge() : manager.GetSubsetBadge(set_id)),
++      left, y, HEADER_BADGE, YELLOW);
++  const float header_x = left + canvas.Px(HEADER_BADGE + 12.0f);
++  float header_y = y + std::round((header_height - canvas.LineHeight(LABEL_SIZE) -
++                                   canvas.LineHeight(NAME_SIZE) - canvas.LineHeight(STATS_SIZE)) /
++                                  2.0f);
++  canvas.Text(title_font, LABEL_SIZE, header_x, header_y, Color(YELLOW), "RETROACHIEVEMENTS");
++  header_y += canvas.LineHeight(LABEL_SIZE);
++  const std::string& name = is_main || !set ? view.list->game_title : set->title;
++  canvas.Text(text_font, NAME_SIZE, header_x, header_y, Color(TEXT),
++              canvas.Shorten(text_font, NAME_SIZE, name, right - header_x));
++  header_y += canvas.LineHeight(NAME_SIZE);
++  if (set)
++  {
++    const std::string stats =
++        fmt::format("{} / {}  {} / {} pts{}", set->unlocked, set->total, set->points_unlocked,
++                    set->points, set->IsComplete() ? "  COMPLETED" : "");
++    const float stats_x = right - canvas.TextWidth(text_font, STATS_SIZE, stats);
++    canvas.Text(text_font, STATS_SIZE, stats_x, header_y,
++                Color(set->IsComplete() ? MINT : TEXT_SOFT), stats);
++    const float bar_y =
++        header_y + std::round((canvas.LineHeight(STATS_SIZE) - canvas.Px(10.0f)) / 2.0f);
++    canvas.ProgressBar(
++        ImVec2(header_x, bar_y), ImVec2(stats_x - canvas.Px(8.0f), bar_y + canvas.Px(10.0f)),
++        set->total ? static_cast<float>(set->unlocked) / set->total : 0.0f, TEXT_SOFT, 2.0f);
++  }
++  y += header_height;
++
++  if (has_tabs)
++  {
++    DrawTabs(canvas, view, left, right, y + canvas.Px(12.0f), tab_height);
++    y += tabs_height;
++  }
++  y += canvas.Px(8.0f);
++
++  if (set)
++  {
++    UpdateScroll(canvas, *set, view.selected, visible_height);
++    const float list_top = y - std::round(s_scroll);
++    draw_list->PushClipRect(ImVec2(left, y), ImVec2(right, y + visible_height), true);
++    for (const Section& section : set->sections)
++    {
++      const float row_top = list_top + s_layout.rows[section.first_achievement].top;
++      canvas.Text(title_font, SECTION_SIZE, left,
++                  row_top - canvas.Px(ROW_GAP + 2.0f) - canvas.LineHeight(SECTION_SIZE),
++                  Color(TEXT_SOFT), ToUpper(section.name));
++    }
++    for (size_t i = 0; i < s_layout.rows.size(); ++i)
++    {
++      const RowLayout& row = s_layout.rows[i];
++      const float row_top = list_top + row.top;
++      if (row_top + row.height < y || row_top > y + visible_height)
++        continue;
++      const Achievement& achievement = set->achievements[i];
++      DrawRow(canvas, achievement, row, ImVec2(left, row_top), s_layout.width, i == view.selected,
++              GetBadge({0, achievement.id},
++                       manager.GetAchievementBadge(achievement.id, !achievement.is_unlocked)));
++    }
++    draw_list->PopClipRect();
++
++    if (list_height > visible_height)
++    {
++      const float bar_left = right - canvas.Px(3.0f);
++      const float thumb_top = y + visible_height * s_scroll / list_height;
++      canvas.Fill(ImVec2(bar_left, y), ImVec2(right, y + visible_height), Color(PURPLE_DARK));
++      canvas.Fill(ImVec2(bar_left, thumb_top),
++                  ImVec2(right, thumb_top + visible_height * visible_height / list_height),
++                  Color(TEXT_SOFT));
++    }
++  }
++  else
++  {
++    float line_y = y + canvas.Px(6.0f);
++    for (const std::string& line : message)
++    {
++      canvas.Text(text_font, MESSAGE_SIZE, left, line_y, Color(TEXT_SOFT), line);
++      line_y += canvas.LineHeight(MESSAGE_SIZE);
++    }
++  }
++  y += visible_height + canvas.Px(10.0f);
++
++  const std::string_view left_hint = !set     ? "" :
++                                     has_tabs ? "LEFT / RIGHT: SET   Y: NEXT SECTION" :
++                                                "Y: NEXT SECTION";
++  const std::string_view right_hint =
++      set ? "A: MORE   X: SETTINGS   B: BACK" : "X: SETTINGS   B: BACK";
++  canvas.Text(title_font, SMALL_SIZE, left, y, Color(TEXT_SOFT), left_hint);
++  canvas.Text(title_font, SMALL_SIZE, right - canvas.TextWidth(title_font, SMALL_SIZE, right_hint),
++              y, Color(TEXT_SOFT), right_hint);
++}
++
++void ReleaseTextures()
++{
++  s_badges.clear();
++  s_layout = {};
++  s_scroll = 0.0f;
++}
++}  // namespace AchievementList
++
++#endif  // USE_RETRO_ACHIEVEMENTS
+diff --git a/Source/Core/VideoCommon/AchievementList.h b/Source/Core/VideoCommon/AchievementList.h
+new file mode 100644
+index 0000000..af9e77f
+--- /dev/null
++++ b/Source/Core/VideoCommon/AchievementList.h
+@@ -0,0 +1,82 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#ifdef USE_RETRO_ACHIEVEMENTS
++
++#include <ctime>
++#include <memory>
++#include <set>
++#include <string>
++#include <vector>
++
++#include "Common/CommonTypes.h"
++
++// The achievements of the running game, as a page of the quick menu. There is a tab for the main
++// set and for each subset.
++namespace AchievementList
++{
++struct Achievement
++{
++  u32 id = 0;
++  std::string title;
++  std::string description;
++  // Such as "3/8" or "45%", if it counts something
++  std::string progress;
++  float percent = 0.0f;
++  u32 points = 0;
++  // A challenge that is being attempted
++  bool is_active = false;
++  bool is_unlocked = false;
++  std::time_t unlock_time = 0;
++};
++
++struct Section
++{
++  std::string name;
++  size_t first_achievement = 0;
++};
++
++struct Set
++{
++  u32 id = 0;
++  std::string title;
++  u32 total = 0;
++  u32 unlocked = 0;
++  u32 points = 0;
++  u32 points_unlocked = 0;
++  // In the order in which they are shown
++  std::vector<Achievement> achievements;
++  std::vector<Section> sections;
++
++  bool IsComplete() const { return total != 0 && unlocked >= total; }
++};
++
++struct List
++{
++  std::string game_title;
++  // Says why there is nothing to show, if there are no sets.
++  std::string message;
++  // The main set comes first.
++  std::vector<Set> sets;
++};
++
++struct View
++{
++  std::shared_ptr<const List> list;
++  size_t set = 0;
++  size_t selected = 0;
++  // The achievements that show their whole text
++  std::set<size_t> opened;
++};
++
++// Can be called from any thread.
++std::shared_ptr<const List> Load();
++
++// The following are called from the video thread.
++void Draw(const View& view);
++void ReleaseTextures();
++}  // namespace AchievementList
++
++#endif  // USE_RETRO_ACHIEVEMENTS
+diff --git a/Source/Core/VideoCommon/AchievementOverlay.cpp b/Source/Core/VideoCommon/AchievementOverlay.cpp
+index a6321ee..1f3e01f 100644
+--- a/Source/Core/VideoCommon/AchievementOverlay.cpp
++++ b/Source/Core/VideoCommon/AchievementOverlay.cpp
+@@ -33,10 +33,8 @@
+ #include "Core/AchievementManager.h"
+ #include "Core/Config/AchievementSettings.h"
+ 
+-#include "VideoCommon/AbstractGfx.h"
+ #include "VideoCommon/AbstractTexture.h"
+-#include "VideoCommon/RenderState.h"
+-#include "VideoCommon/TextureConfig.h"
++#include "VideoCommon/AchievementCanvas.h"
+ 
+ namespace AchievementOverlay
+ {
+@@ -54,20 +52,7 @@ constexpr float MAX_PROGRESS_TIME = 4.0f;
+ // A button that is pressed for the game must not close the popup before it was seen.
+ constexpr float MIN_SET_COMPLETE_TIME = 2.0f;
+ 
+-constexpr u32 INK = 0x241A45;
+-constexpr u32 PURPLE = 0x5B4B95;
+-constexpr u32 PURPLE_LIGHT = 0x7B6BB5;
+-constexpr u32 PURPLE_DARK = 0x3D2F6E;
+-constexpr u32 YELLOW = 0xF3C234;
+-constexpr u32 CORAL = 0xF2707A;
+-constexpr u32 PINK = 0xF25C8A;
+-constexpr u32 MINT = 0xA8E6B0;
+-constexpr u32 TEXT = 0xF1EEFB;
+-constexpr u32 TEXT_SOFT = 0xB3ABD3;
+-constexpr u32 WHITE = 0xFFFFFF;
+-constexpr u32 BLACK = 0x000000;
+-
+-using Popup = std::variant<Unlock, SetComplete>;
++using Popup = std::variant<Unlock, SetComplete, Note>;
+ 
+ std::mutex s_mutex;
+ // These are protected by the mutex. The first popup is the one that is shown.
+@@ -81,8 +66,11 @@ float s_progress_time = 0.0f;
+ bool s_progress_hiding = false;
+ u32 s_progress_id = 0;
+ bool s_preview_tracker = false;
++bool s_popup_is_preview = false;
+ 
+ std::atomic<bool> s_can_close_set_complete = false;
++// Since a preview was started and until nothing of it is left
++std::atomic<bool> s_is_previewing = false;
+ 
+ // The rest belongs to the video thread.
+ struct Tracker
+@@ -99,200 +87,10 @@ std::unique_ptr<AbstractTexture> s_popup_texture;
+ u32 s_popup_texture_id = 0;
+ std::unique_ptr<AbstractTexture> s_progress_texture;
+ u32 s_progress_texture_id = 0;
+-ImFont* s_title_font = nullptr;
+-ImFont* s_text_font = nullptr;
+ 
+ // The number of the tracker that only exists for the preview. Real ones aren't 0.
+ constexpr u32 PREVIEW_TRACKER_ID = 0;
+ 
+-ImU32 Color(u32 rgb, float alpha = 1.0f)
+-{
+-  return IM_COL32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF,
+-                  static_cast<int>(std::lround(std::clamp(alpha, 0.0f, 1.0f) * 255.0f)));
+-}
+-
+-float EaseOut(float t)
+-{
+-  const float rest = 1.0f - std::clamp(t, 0.0f, 1.0f);
+-  return 1.0f - rest * rest * rest;
+-}
+-
+-std::unique_ptr<AbstractTexture> CreateTexture(const Picture& picture)
+-{
+-  if (picture.width == 0 || picture.height == 0 ||
+-      picture.data.size() < sizeof(u32) * picture.width * picture.height)
+-  {
+-    return nullptr;
+-  }
+-  const TextureConfig config(picture.width, picture.height, 1, 1, 1, AbstractTextureFormat::RGBA8,
+-                             0, AbstractTextureType::Texture_2DArray);
+-  auto texture = g_gfx->CreateTexture(config, "Achievement badge");
+-  if (texture)
+-  {
+-    texture->Load(0, picture.width, picture.height, picture.width, picture.data.data(),
+-                  sizeof(u32) * picture.width * picture.height);
+-  }
+-  return texture;
+-}
+-
+-// Draws in a unit that is a fixed part of the screen.
+-class Canvas
+-{
+-public:
+-  Canvas(ImDrawList* draw_list, float unit) : m_draw_list(draw_list), m_unit(unit) {}
+-
+-  float Px(float value) const { return std::round(value * m_unit); }
+-  float LineHeight(float size) const { return std::round(size * m_unit * 1.3f); }
+-  static ImFont* TitleFont() { return s_title_font ? s_title_font : ImGui::GetFont(); }
+-  static ImFont* TextFont() { return s_text_font ? s_text_font : ImGui::GetFont(); }
+-
+-  float TextWidth(ImFont* font, float size, std::string_view text) const
+-  {
+-    return font
+-        ->CalcTextSizeA(FontSize(size), FLT_MAX, 0.0f, text.data(), text.data() + text.size())
+-        .x;
+-  }
+-
+-  // Splits the text into lines, the last of which ends in dots if there was more.
+-  std::vector<std::string> Wrap(ImFont* font, float size, std::string_view text, float width,
+-                                size_t max_lines) const
+-  {
+-    std::vector<std::string> lines;
+-    const char* begin = text.data();
+-    const char* const end = begin + text.size();
+-    while (begin < end && lines.size() < max_lines)
+-    {
+-      const char* line_end = font->CalcWordWrapPosition(FontSize(size), begin, end, width);
+-      if (line_end == begin)
+-        line_end = std::min(begin + GetCharacterSize(*begin), end);
+-      const bool is_last = lines.size() + 1 == max_lines;
+-      if (is_last && line_end < end)
+-      {
+-        lines.push_back(Shorten(font, size, std::string(begin, end), width));
+-        break;
+-      }
+-      lines.emplace_back(begin, line_end);
+-      begin = line_end;
+-      while (begin < end && (*begin == ' ' || *begin == '\n'))
+-        ++begin;
+-    }
+-    return lines;
+-  }
+-
+-  std::string Shorten(ImFont* font, float size, std::string text, float width) const
+-  {
+-    std::ranges::replace(text, '\n', ' ');
+-    if (TextWidth(font, size, text) <= width)
+-      return text;
+-    while (!text.empty() && TextWidth(font, size, text + "...") > width)
+-    {
+-      // Don't leave a part of a character behind.
+-      while (text.size() > 1 && (static_cast<u8>(text.back()) & 0xC0) == 0x80)
+-        text.pop_back();
+-      text.pop_back();
+-    }
+-    while (!text.empty() && text.back() == ' ')
+-      text.pop_back();
+-    return text + "...";
+-  }
+-
+-  // The position is the top left of a line, in which the text is centered vertically.
+-  void Text(ImFont* font, float size, float x, float y, ImU32 color, std::string_view text,
+-            const ImVec4* clip = nullptr) const
+-  {
+-    const float font_size = FontSize(size);
+-    m_draw_list->AddText(
+-        font, font_size,
+-        ImVec2(std::round(x), std::round(y + (LineHeight(size) - font_size) / 2.0f)), color,
+-        text.data(), text.data() + text.size(), 0.0f, clip);
+-  }
+-
+-  void CenteredText(ImFont* font, float size, float center, float y, ImU32 color,
+-                    std::string_view text) const
+-  {
+-    Text(font, size, center - TextWidth(font, size, text) / 2.0f, y, color, text);
+-  }
+-
+-  void Fill(const ImVec2& min, const ImVec2& max, ImU32 color) const
+-  {
+-    m_draw_list->AddRectFilled(min, max, color);
+-  }
+-
+-  void Box(const ImVec2& min, const ImVec2& max, ImU32 fill, ImU32 border, float width) const
+-  {
+-    const float w = std::max(Px(width), 1.0f);
+-    Fill(ImVec2(min.x + w, min.y + w), ImVec2(max.x - w, max.y - w), fill);
+-    Fill(min, ImVec2(max.x, min.y + w), border);
+-    Fill(ImVec2(min.x, max.y - w), max, border);
+-    Fill(ImVec2(min.x, min.y + w), ImVec2(min.x + w, max.y - w), border);
+-    Fill(ImVec2(max.x - w, min.y + w), ImVec2(max.x, max.y - w), border);
+-  }
+-
+-  // The size includes the shadow at the bottom right.
+-  void Panel(const ImVec2& min, const ImVec2& size, u32 accent, float opacity, float border,
+-             float shadow) const
+-  {
+-    const float s = Px(shadow);
+-    const ImVec2 max{min.x + size.x - s, min.y + size.y - s};
+-    // Only the part that can be seen, so that it doesn't show through the panel.
+-    Fill(ImVec2(max.x, min.y + s), ImVec2(max.x + s, max.y + s), Color(INK, opacity));
+-    Fill(ImVec2(min.x + s, max.y), ImVec2(max.x, max.y + s), Color(INK, opacity));
+-    Box(min, max, Color(INK, opacity), Color(accent), border);
+-  }
+-
+-  void Image(const AbstractTexture* texture, const ImVec2& min, const ImVec2& max) const
+-  {
+-    if (!texture)
+-      return;
+-    // Everything else is drawn with point sampling, which looks bad on a resized picture.
+-    m_draw_list->AddCallback(
+-        [](const ImDrawList*, const ImDrawCmd*) {
+-          g_gfx->SetSamplerState(0, RenderState::GetLinearSamplerState());
+-        },
+-        nullptr);
+-    m_draw_list->AddImage(*texture, min, max);
+-    m_draw_list->AddCallback(
+-        [](const ImDrawList*, const ImDrawCmd*) {
+-          g_gfx->SetSamplerState(0, RenderState::GetPointSamplerState());
+-        },
+-        nullptr);
+-  }
+-
+-  void Badge(const AbstractTexture* texture, float x, float y, float size, u32 border) const
+-  {
+-    const ImVec2 min{x, y};
+-    const ImVec2 max{x + Px(size), y + Px(size)};
+-    const float inset = Px(2.0f);
+-    Box(min, max, Color(PURPLE_DARK), Color(border), 2.0f);
+-    Image(texture, ImVec2(min.x + inset, min.y + inset), ImVec2(max.x - inset, max.y - inset));
+-  }
+-
+-  void Star(const ImVec2& center, float radius, ImU32 color) const
+-  {
+-    // Fonts don't always have a star.
+-    for (int i = 0; i < 10; ++i)
+-    {
+-      const float angle = std::numbers::pi_v<float> * (0.2f * i - 0.5f);
+-      const float distance = i % 2 == 0 ? radius : radius * 0.45f;
+-      m_draw_list->PathLineTo(
+-          ImVec2(center.x + std::cos(angle) * distance, center.y + std::sin(angle) * distance));
+-    }
+-    m_draw_list->PathFillConcave(color);
+-  }
+-
+-private:
+-  float FontSize(float size) const { return std::max(std::round(size * m_unit), 6.0f); }
+-
+-  static int GetCharacterSize(char first_byte)
+-  {
+-    const u8 value = static_cast<u8>(first_byte);
+-    return value < 0x80 ? 1 : value < 0xE0 ? 2 : value < 0xF0 ? 3 : 4;
+-  }
+-
+-  ImDrawList* m_draw_list;
+-  float m_unit;
+-};
+-
+ // Changes everything that is drawn while it exists.
+ class Transform
+ {
+@@ -331,6 +129,8 @@ private:
+ 
+ float GetDuration(const Popup& popup)
+ {
++  if (const auto* const note = std::get_if<Note>(&popup))
++    return note->seconds + 2.0f * FADE_TIME;
+   const int seconds =
+       Config::Get(std::holds_alternative<Unlock>(popup) ? Config::RA_UNLOCK_POPUP_DURATION :
+                                                           Config::RA_SET_COMPLETE_POPUP_DURATION);
+@@ -339,17 +139,24 @@ float GetDuration(const Popup& popup)
+ 
+ void PlaySoundFor(const Popup& popup)
+ {
++  if (std::holds_alternative<Note>(popup))
++    return;
+   AchievementManager::GetInstance().PlayAudioCue(std::holds_alternative<Unlock>(popup) ?
+                                                      AchievementManager::SoundType::Unlock :
+                                                      AchievementManager::SoundType::SetComplete);
+ }
+ 
++bool IsEnabled(const Popup& popup)
++{
++  if (const auto* const note = std::get_if<Note>(&popup))
++    return note->is_important || Config::Get(Config::RA_MESSAGE_POPUPS_ENABLED);
++  return Config::Get(std::holds_alternative<Unlock>(popup) ? Config::RA_UNLOCK_POPUP_ENABLED :
++                                                             Config::RA_SET_COMPLETE_POPUP_ENABLED);
++}
++
+ void AddPopup(Popup popup)
+ {
+-  const bool enabled =
+-      Config::Get(std::holds_alternative<Unlock>(popup) ? Config::RA_UNLOCK_POPUP_ENABLED :
+-                                                          Config::RA_SET_COMPLETE_POPUP_ENABLED);
+-  if (!enabled)
++  if (!IsEnabled(popup))
+   {
+     PlaySoundFor(popup);
+     return;
+@@ -363,6 +170,7 @@ void ResetPopup()
+   s_popup_time = 0.0f;
+   s_popup_started = false;
+   s_popup_closing = false;
++  s_popup_is_preview = false;
+   s_can_close_set_complete = false;
+   ++s_popup_id;
+ }
+@@ -373,9 +181,23 @@ void ShowPreview(Popup popup)
+   s_popups.clear();
+   s_popups.push_back(std::move(popup));
+   ResetPopup();
++  s_popup_is_preview = true;
++  s_is_previewing = true;
+ }
+ 
+-void DrawUnlock(ImDrawList* draw_list, const Unlock& unlock, float time, float alpha)
++// What the popups for unlocked achievements and for notes have in common
++struct SmallPopup
++{
++  std::string_view label;
++  std::string_view title;
++  std::string_view description;
++  u32 points = 0;
++  bool has_badge = false;
++  // Otherwise, it always has the full width.
++  bool fits_text = false;
++};
++
++void DrawSmallPopup(ImDrawList* draw_list, const SmallPopup& popup, float time, float alpha)
+ {
+   const ImVec2 screen = ImGui::GetIO().DisplaySize;
+   const float size = std::clamp(Config::Get(Config::RA_UNLOCK_POPUP_SIZE), 25, 400) / 100.0f;
+@@ -392,22 +214,32 @@ void DrawUnlock(ImDrawList* draw_list, const Unlock& unlock, float time, float a
+   constexpr float BADGE_SIZE = 56.0f;
+ 
+   const std::string points =
+-      unlock.points == 0 ? "" :
+-                           fmt::format("{} {}", unlock.points, unlock.points == 1 ? "pt" : "pts");
++      popup.points == 0 ? "" : fmt::format("{} {}", popup.points, popup.points == 1 ? "pt" : "pts");
+   const float points_width =
+       points.empty() ? 0.0f : canvas.TextWidth(title_font, LABEL_SIZE, points) + canvas.Px(16.0f);
+-  const float width = canvas.Px(420.0f);
+-  const float text_x = canvas.Px(12.0f + BADGE_SIZE + 12.0f);
++  const float text_x = canvas.Px(popup.has_badge ? 12.0f + BADGE_SIZE + 12.0f : 12.0f);
++  float width = canvas.Px(420.0f);
++  if (popup.fits_text)
++  {
++    // This rounds up, so that the longest line doesn't wrap.
++    const float longest =
++        std::ceil(std::max({canvas.TextWidth(title_font, LABEL_SIZE, popup.label),
++                            canvas.TextWidth(text_font, TITLE_SIZE, popup.title),
++                            canvas.TextWidth(text_font, DESCRIPTION_SIZE, popup.description)}));
++    width = std::min(width, text_x + longest + canvas.Px(21.0f));
++  }
+   const float text_width =
+       width - text_x - canvas.Px(20.0f) - (points.empty() ? 0.0f : points_width + canvas.Px(14.0f));
+ 
+-  const auto title = canvas.Wrap(text_font, TITLE_SIZE, unlock.title, text_width, 2);
++  const auto title = canvas.Wrap(text_font, TITLE_SIZE, popup.title, text_width,
++                                 popup.description.empty() ? 4 : 2);
+   const auto description =
+-      canvas.Wrap(text_font, DESCRIPTION_SIZE, unlock.description, text_width, 3);
++      canvas.Wrap(text_font, DESCRIPTION_SIZE, popup.description, text_width, 3);
+   const float text_height = canvas.LineHeight(LABEL_SIZE) +
+                             canvas.LineHeight(TITLE_SIZE) * title.size() +
+                             canvas.LineHeight(DESCRIPTION_SIZE) * description.size();
+-  const float content_height = std::max(text_height, canvas.Px(BADGE_SIZE));
++  const float content_height =
++      popup.has_badge ? std::max(text_height, canvas.Px(BADGE_SIZE)) : text_height;
+   const float height = content_height + canvas.Px(24.0f);
+ 
+   const auto position = Config::Get(Config::RA_UNLOCK_POPUP_POSITION);
+@@ -430,12 +262,15 @@ void DrawUnlock(ImDrawList* draw_list, const Unlock& unlock, float time, float a
+   canvas.Panel(ImVec2(x, y), ImVec2(width, height), accent, opacity, 3.0f, 4.0f);
+ 
+   const float content_y = y + canvas.Px(10.0f);
+-  canvas.Badge(s_popup_texture.get(), x + canvas.Px(12.0f),
+-               content_y + std::round((content_height - canvas.Px(BADGE_SIZE)) / 2.0f), BADGE_SIZE,
+-               TEXT_SOFT);
++  if (popup.has_badge)
++  {
++    canvas.Badge(s_popup_texture.get(), x + canvas.Px(12.0f),
++                 content_y + std::round((content_height - canvas.Px(BADGE_SIZE)) / 2.0f),
++                 BADGE_SIZE, TEXT_SOFT);
++  }
+ 
+   float line_y = content_y + std::round((content_height - text_height) / 2.0f);
+-  canvas.Text(title_font, LABEL_SIZE, x + text_x, line_y, Color(accent), "ACHIEVEMENT UNLOCKED");
++  canvas.Text(title_font, LABEL_SIZE, x + text_x, line_y, Color(accent), popup.label);
+   line_y += canvas.LineHeight(LABEL_SIZE);
+   for (const std::string& line : title)
+   {
+@@ -772,12 +607,29 @@ void DrawPopup(ImDrawList* draw_list, float delta)
+       EaseOut(s_popup_time / FADE_TIME) * EaseOut((duration - s_popup_time) / FADE_TIME);
+   if (const auto* const unlock = std::get_if<Unlock>(&popup))
+   {
+-    DrawUnlock(draw_list, *unlock, s_popup_time, alpha);
++    DrawSmallPopup(draw_list,
++                   {.label = "ACHIEVEMENT UNLOCKED",
++                    .title = unlock->title,
++                    .description = unlock->description,
++                    .points = unlock->points,
++                    .has_badge = true},
++                   s_popup_time, alpha);
++  }
++  else if (const auto* const note = std::get_if<Note>(&popup))
++  {
++    DrawSmallPopup(draw_list,
++                   {.label = "RETROACHIEVEMENTS",
++                    .title = note->title,
++                    .description = note->text,
++                    .has_badge = note->badge.width != 0,
++                    .fits_text = true},
++                   s_popup_time, alpha);
+   }
+   else
+   {
+     DrawSetComplete(draw_list, std::get<SetComplete>(popup), s_popup_time, alpha);
+-    s_can_close_set_complete = s_popup_time >= MIN_SET_COMPLETE_TIME && !s_popup_closing;
++    s_can_close_set_complete =
++        (s_popup_is_preview || s_popup_time >= MIN_SET_COMPLETE_TIME) && !s_popup_closing;
+   }
+ }
+ 
+@@ -997,12 +849,7 @@ float DrawTrackers(ImDrawList* draw_list, float delta)
+   const ImVec2 bar_min{text_x + value_width + canvas.Px(6.0f),
+                        y + std::round((canvas.LineHeight(VALUE_SIZE) - bar_height) / 2.0f)};
+   const ImVec2 bar_max{bar_min.x + canvas.Px(BAR_WIDTH), bar_min.y + bar_height};
+-  const float border = std::max(canvas.Px(1.0f), 1.0f);
+-  canvas.Box(bar_min, bar_max, Color(PURPLE_DARK), Color(BLACK), 1.0f);
+-  const float filled = (bar_max.x - bar_min.x - 2.0f * border) *
+-                       std::clamp(s_progress->percent / 100.0f, 0.0f, 1.0f);
+-  canvas.Fill(ImVec2(bar_min.x + border, bar_min.y + border),
+-              ImVec2(bar_min.x + border + filled, bar_max.y - border), Color(MINT));
++  canvas.ProgressBar(bar_min, bar_max, s_progress->percent / 100.0f, BLACK, 1.0f);
+   transform.Fade(s_progress_hiding ? 1.0f - s_progress_time / TRACKER_FADE_TIME : 1.0f);
+   return min.y;
+ }
+@@ -1018,6 +865,11 @@ void ShowSetComplete(SetComplete set)
+   AddPopup(std::move(set));
+ }
+ 
++void ShowNote(Note note)
++{
++  AddPopup(std::move(note));
++}
++
+ void ShowProgress(Progress progress)
+ {
+   std::lock_guard lock(s_mutex);
+@@ -1043,6 +895,7 @@ void Clear()
+   ResetPopup();
+   s_progress.reset();
+   s_preview_tracker = false;
++  s_is_previewing = false;
+ }
+ 
+ void PreviewUnlock()
+@@ -1085,6 +938,12 @@ void PreviewTrackers()
+   ShowProgress(std::move(progress));
+   std::lock_guard lock(s_mutex);
+   s_preview_tracker = true;
++  s_is_previewing = true;
++}
++
++bool IsPreviewing()
++{
++  return s_is_previewing;
+ }
+ 
+ bool CanCloseSetComplete()
+@@ -1117,8 +976,8 @@ void LoadFonts(const std::string& fallback_font)
+     }
+     return font;
+   };
+-  s_title_font = load("Silkscreen-Bold.ttf");
+-  s_text_font = load("IBMPlexMono-SemiBold.ttf");
++  g_title_font = load("Silkscreen-Bold.ttf");
++  g_text_font = load("IBMPlexMono-SemiBold.ttf");
+ }
+ 
+ float Draw()
+@@ -1135,6 +994,11 @@ float Draw()
+   UpdateTrackers(delta);
+   const float top = DrawTrackers(draw_list, delta);
+   DrawPopup(draw_list, delta);
++  if (s_popups.empty() && !s_progress &&
++      std::ranges::none_of(s_trackers, [](const Tracker& x) { return x.id == PREVIEW_TRACKER_ID; }))
++  {
++    s_is_previewing = false;
++  }
+   return top;
+ }
+ 
+@@ -1144,8 +1008,8 @@ void Release()
+   s_trackers.clear();
+   s_popup_texture.reset();
+   s_progress_texture.reset();
+-  s_title_font = nullptr;
+-  s_text_font = nullptr;
++  g_title_font = nullptr;
++  g_text_font = nullptr;
+ }
+ }  // namespace AchievementOverlay
+ 
+diff --git a/Source/Core/VideoCommon/AchievementOverlay.h b/Source/Core/VideoCommon/AchievementOverlay.h
+index fa69373..ba087de 100644
+--- a/Source/Core/VideoCommon/AchievementOverlay.h
++++ b/Source/Core/VideoCommon/AchievementOverlay.h
+@@ -52,6 +52,17 @@ struct SetComplete
+   Picture badge;
+ };
+ 
++// Something that has to be said, such as how many achievements of a game are unlocked
++struct Note
++{
++  std::string title;
++  std::string text;
++  float seconds = 3.5f;
++  // Shown even if these messages are turned off
++  bool is_important = false;
++  Picture badge;
++};
++
+ struct Progress
+ {
+   std::string title;
+@@ -66,6 +77,7 @@ struct Progress
+ // Popups are shown one after the other, each with its sound.
+ void ShowUnlock(Unlock unlock);
+ void ShowSetComplete(SetComplete set);
++void ShowNote(Note note);
+ void ShowProgress(Progress progress);
+ void HideProgress();
+ void Clear();
+@@ -74,6 +86,7 @@ void Clear();
+ void PreviewUnlock();
+ void PreviewSetComplete();
+ void PreviewTrackers();
++bool IsPreviewing();
+ 
+ // Whether the popup for a completed set has been there for long enough that a button may close it.
+ bool CanCloseSetComplete();
+diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
+index bcdd49e..64d4f35 100644
+--- a/Source/Core/VideoCommon/CMakeLists.txt
++++ b/Source/Core/VideoCommon/CMakeLists.txt
+@@ -8,6 +8,9 @@ add_library(videocommon
+   AbstractStagingTexture.h
+   AbstractTexture.cpp
+   AbstractTexture.h
++  AchievementCanvas.h
++  AchievementList.cpp
++  AchievementList.h
+   AchievementOverlay.cpp
+   AchievementOverlay.h
+   Assets/AssetListener.h
+diff --git a/Source/Core/VideoCommon/OnScreenUI.cpp b/Source/Core/VideoCommon/OnScreenUI.cpp
+index 71bb9f9..6e9f88f 100644
+--- a/Source/Core/VideoCommon/OnScreenUI.cpp
++++ b/Source/Core/VideoCommon/OnScreenUI.cpp
+@@ -388,9 +388,14 @@ void OnScreenUI::Finalize()
+   perf_metrics.DrawImGuiStats(m_backbuffer_scale);
+   DrawDebugText();
+   OSD::DrawMessages();
+-  DrawAchievements();
++  // Previews are started in the menu, which would hide them.
++  const bool draw_popups_last = QuickMenu::ArePopupsAbove();
++  if (!draw_popups_last)
++    DrawAchievements();
+   GuideWindow::Draw();
+   QuickMenu::Draw();
++  if (draw_popups_last)
++    DrawAchievements();
+   ImGui::Render();
+ 
+   // Check for font changes
+diff --git a/Source/Core/VideoCommon/QuickMenu.cpp b/Source/Core/VideoCommon/QuickMenu.cpp
+index 13b8a46..584c9be 100644
+--- a/Source/Core/VideoCommon/QuickMenu.cpp
++++ b/Source/Core/VideoCommon/QuickMenu.cpp
+@@ -27,11 +27,14 @@
+ 
+ #include "Common/Config/Config.h"
+ #include "Common/Config/Layer.h"
++#include "Common/FileSearch.h"
++#include "Common/FileUtil.h"
+ #include "Common/StringUtil.h"
+ 
+ #include "Core/AchievementManager.h"
+ #include "Core/ActionReplay.h"
+ #include "Core/CheatFile.h"
++#include "Core/Config/AchievementSettings.h"
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Config/UISettings.h"
+@@ -60,6 +63,9 @@
+ 
+ #include "VideoCommon/AbstractGfx.h"
+ #include "VideoCommon/AbstractTexture.h"
++#include "VideoCommon/AchievementCanvas.h"
++#include "VideoCommon/AchievementList.h"
++#include "VideoCommon/AchievementOverlay.h"
+ #include "VideoCommon/AsyncRequests.h"
+ #include "VideoCommon/Present.h"
+ #include "VideoCommon/RenderState.h"
+@@ -86,10 +92,18 @@ enum class Page
+   CheatFiles,
+   CheatFileMode,
+   Guide,
++#ifdef USE_RETRO_ACHIEVEMENTS
++  Achievements,
++  AchievementSettings,
++  UnlockPopup,
++  SetCompletePopup,
++  Trackers,
++  SoundFiles,
++#endif  // USE_RETRO_ACHIEVEMENTS
+ };
+ 
+ // Longer pages scroll.
+-constexpr size_t MAX_VISIBLE_ROWS = 13;
++constexpr size_t MAX_VISIBLE_ROWS = 14;
+ 
+ struct Row
+ {
+@@ -129,6 +143,12 @@ struct View
+   bool has_slot = false;
+   std::string slot_title;
+   State::SlotPreview slot;
++#ifdef USE_RETRO_ACHIEVEMENTS
++  // Drawn like the popups for achievements
++  bool is_about_achievements = false;
++  // Replaces everything else
++  std::optional<AchievementList::View> achievements;
++#endif  // USE_RETRO_ACHIEVEMENTS
+ };
+ 
+ // The cheats are shown in blocks: first the favorites, then the others. Within both, the Action
+@@ -174,6 +194,12 @@ bool s_move_changed = false;
+ std::string s_cheat_file;
+ // Shown in place of the hint until the next press
+ std::string s_notice;
++#ifdef USE_RETRO_ACHIEVEMENTS
++bool s_started_with_achievements = false;
++AchievementList::View s_achievements;
++AchievementManager::SoundType s_sound_type = AchievementManager::SoundType::Unlock;
++bool s_hardcore_mode_changed = false;
++#endif  // USE_RETRO_ACHIEVEMENTS
+ 
+ // These are only used by the video thread.
+ std::shared_ptr<const State::Screenshot> s_picture;
+@@ -337,6 +363,13 @@ std::vector<Row> CreateMainPage()
+   rows.push_back(PageRow("Sound and Speed", Page::Sound));
+   if (GameGuide::HasGuide())
+     rows.push_back(PageRow("Guide", Page::Guide));
++#ifdef USE_RETRO_ACHIEVEMENTS
++  rows.push_back(PageRow("Achievements", Page::Achievements));
++  rows.back().value = [] {
++    const auto& sets = s_achievements.list->sets;
++    return sets.empty() ? ">" : fmt::format("{} / {}  >", sets[0].unlocked, sets[0].total);
++  };
++#endif  // USE_RETRO_ACHIEVEMENTS
+   rows.push_back(ActionRow("Take Screenshot", Action::TakeScreenshot));
+   rows.push_back(ActionRow("Toggle Fullscreen", Action::ToggleFullscreen));
+   rows.push_back(ActionRow("Reset Game", Action::Reset, true));
+@@ -471,7 +504,7 @@ std::vector<Row> CreateSoundPage()
+ }
+ 
+ // Unlike the graphics, these are the same for all games.
+-Row GuideToggleRow(std::string label, const Config::Info<bool>& setting)
++Row GeneralToggleRow(std::string label, const Config::Info<bool>& setting)
+ {
+   const auto toggle = [&setting] {
+     Config::SetBaseOrCurrent(setting, !Config::Get(setting));
+@@ -483,14 +516,14 @@ Row GuideToggleRow(std::string label, const Config::Info<bool>& setting)
+           .confirm = toggle};
+ }
+ 
+-Row GuidePercentRow(std::string label, const Config::Info<int>& setting, int minimum, int maximum)
++Row GeneralNumberRow(std::string label, const Config::Info<int>& setting, int minimum, int maximum,
++                     int step, std::string_view unit)
+ {
+-  constexpr int STEP = 10;
+   return {.label = std::move(label),
+-          .value = [&setting] { return fmt::format("{} %", Config::Get(setting)); },
++          .value = [&setting, unit] { return fmt::format("{} {}", Config::Get(setting), unit); },
+           .change =
+-              [&setting, minimum, maximum](int direction) {
+-                const int value = Config::Get(setting) + direction * STEP;
++              [&setting, minimum, maximum, step](int direction) {
++                const int value = Config::Get(setting) + direction * step;
+                 Config::SetBaseOrCurrent(setting, std::clamp(value, minimum, maximum));
+                 return Action::None;
+               }};
+@@ -514,7 +547,7 @@ std::string GetCornerName(Config::GuideCorner corner)
+ std::vector<Row> CreateGuidePage()
+ {
+   std::vector<Row> rows;
+-  rows.push_back(GuideToggleRow("Show Guide", Config::MAIN_GUIDE_SHOW));
++  rows.push_back(GeneralToggleRow("Show Guide", Config::MAIN_GUIDE_SHOW));
+   rows.push_back({.label = "Page",
+                   .value =
+                       [] {
+@@ -528,8 +561,8 @@ std::vector<Row> CreateGuidePage()
+                         return Action::None;
+                       },
+                   .enabled = [] { return !GameGuide::IsOnOtherDisplay(); }});
+-  rows.push_back(GuideToggleRow("Hints and Story Spoilers", Config::MAIN_GUIDE_SHOW_HINTS));
+-  rows.push_back(GuideToggleRow("Warnings About Missables", Config::MAIN_GUIDE_WARNINGS));
++  rows.push_back(GeneralToggleRow("Hints and Story Spoilers", Config::MAIN_GUIDE_SHOW_HINTS));
++  rows.push_back(GeneralToggleRow("Warnings About Missables", Config::MAIN_GUIDE_WARNINGS));
+   rows.push_back({.label = "Corner",
+                   .value = [] { return GetCornerName(Config::Get(Config::MAIN_GUIDE_CORNER)); },
+                   .change =
+@@ -541,8 +574,8 @@ std::vector<Row> CreateGuidePage()
+                             Config::GuideCorner((corner + direction + COUNT) % COUNT));
+                         return Action::None;
+                       }});
+-  rows.push_back(GuidePercentRow("Size", Config::MAIN_GUIDE_SIZE, 50, 200));
+-  rows.push_back(GuidePercentRow("Opacity", Config::MAIN_GUIDE_OPACITY, 30, 100));
++  rows.push_back(GeneralNumberRow("Size", Config::MAIN_GUIDE_SIZE, 50, 200, 10, "%"));
++  rows.push_back(GeneralNumberRow("Opacity", Config::MAIN_GUIDE_OPACITY, 30, 100, 10, "%"));
+   const auto toggle_other_display = [] {
+     const bool use_other_display = !Config::Get(Config::MAIN_GUIDE_OTHER_DISPLAY);
+     Config::SetBaseOrCurrent(Config::MAIN_GUIDE_OTHER_DISPLAY, use_other_display);
+@@ -580,6 +613,263 @@ std::vector<Row> CreateGuidePage()
+   return rows;
+ }
+ 
++#ifdef USE_RETRO_ACHIEVEMENTS
++// The achievements themselves are drawn by AchievementList.
++std::vector<Row> CreateAchievementsPage()
++{
++  const auto& sets = s_achievements.list->sets;
++  if (sets.empty())
++    return {{.label = s_achievements.list->message}};
++
++  std::vector<Row> rows(sets[s_achievements.set].achievements.size());
++  for (size_t i = 0; i < rows.size(); ++i)
++  {
++    rows[i].confirm = [i] {
++      if (s_achievements.opened.erase(i) == 0)
++        s_achievements.opened.insert(i);
++      return Action::None;
++    };
++  }
++  return rows;
++}
++
++void ShowAchievementSet(size_t index)
++{
++  s_achievements.set = index;
++  s_achievements.opened.clear();
++  s_rows = CreateAchievementsPage();
++  s_selected = 0;
++}
++
++// Left and right change the set, or skip some achievements if there is only one.
++void ChangeAchievementSet(int direction)
++{
++  constexpr size_t SKIPPED_ROWS = 5;
++  const size_t count = s_achievements.list->sets.size();
++  if (count > 1)
++    ShowAchievementSet((s_achievements.set + count + direction) % count);
++  else if (direction < 0)
++    s_selected -= std::min(s_selected, SKIPPED_ROWS);
++  else
++    s_selected = std::min(s_selected + SKIPPED_ROWS, s_rows.size() - 1);
++}
++
++void ShowNextAchievementSection()
++{
++  if (s_achievements.list->sets.empty())
++    return;
++  const auto& sections = s_achievements.list->sets[s_achievements.set].sections;
++  const auto next = std::ranges::find_if(sections, [](const AchievementList::Section& section) {
++    return section.first_achievement > s_selected;
++  });
++  s_selected = next == sections.end() ? 0 : next->first_achievement;
++}
++
++std::vector<Row> CreateAchievementSettingsPage()
++{
++  std::vector<Row> rows;
++  rows.push_back(PageRow("Achievement Unlocked", Page::UnlockPopup));
++  rows.push_back(PageRow("Set Completed", Page::SetCompletePopup));
++  rows.push_back(PageRow("Trackers", Page::Trackers));
++  rows.push_back(GeneralToggleRow("Sign-In and Game Messages", Config::RA_MESSAGE_POPUPS_ENABLED));
++  rows.push_back(GeneralToggleRow("All Achievement Sounds", Config::RA_SOUND_ENABLED));
++  rows.push_back({.label = "Hardcore Mode",
++                  .value = [] { return OnOff(Config::Get(Config::RA_HARDCORE_ENABLED)); },
++                  .confirm =
++                      [] {
++                        Config::SetBaseOrCurrent(Config::RA_HARDCORE_ENABLED, false);
++                        s_hardcore_mode_changed = true;
++                        s_selected = 0;
++                        return Action::None;
++                      },
++                  // Turning it on would have to restart the game.
++                  .enabled = [] { return Config::Get(Config::RA_HARDCORE_ENABLED); },
++                  .ask_first = true});
++  return rows;
++}
++
++// Goes through the choices, starting with the first one if the current value is none of them.
++template <typename T, size_t N>
++Row GeneralChoiceRow(std::string label, const Config::Info<T>& setting,
++                     const std::array<std::pair<const char*, T>, N>& choices)
++{
++  const auto find = [&setting, &choices] {
++    return std::ranges::find(choices, Config::Get(setting), &std::pair<const char*, T>::second);
++  };
++  return {.label = std::move(label),
++          .value =
++              [&choices, find] {
++                const auto it = find();
++                return std::string(it == choices.end() ? "Custom" : it->first);
++              },
++          .change =
++              [&setting, &choices, find](int direction) {
++                const auto it = find();
++                const size_t index =
++                    it == choices.end() ? 0 : (it - choices.begin() + N + direction) % N;
++                Config::SetBaseOrCurrent(setting, choices[index].second);
++                return Action::None;
++              }};
++}
++
++Row ColorRow(const Config::Info<u32>& setting)
++{
++  static constexpr std::array<std::pair<const char*, u32>, 8> COLORS{{
++      {"Yellow", AchievementOverlay::YELLOW},
++      {"Orange", 0xF29A4A},
++      {"Coral", AchievementOverlay::CORAL},
++      {"Pink", AchievementOverlay::PINK},
++      {"Purple", 0xB79CF5},
++      {"Blue", 0x6EB8F7},
++      {"Mint", AchievementOverlay::MINT},
++      {"White", AchievementOverlay::TEXT},
++  }};
++  return GeneralChoiceRow("Color", setting, COLORS);
++}
++
++const Config::Info<std::string>& GetSoundFileSetting(AchievementManager::SoundType type)
++{
++  return type == AchievementManager::SoundType::Unlock ? Config::RA_UNLOCK_SOUND_FILE :
++                                                         Config::RA_SET_COMPLETE_SOUND_FILE;
++}
++
++std::string GetFileName(const std::string& path)
++{
++  std::string name, extension;
++  SplitPath(path, nullptr, &name, &extension);
++  return name + extension;
++}
++
++void AddSoundRows(std::vector<Row>* rows, AchievementManager::SoundType type,
++                  const Config::Info<bool>& enabled, const Config::Info<int>& volume)
++{
++  rows->push_back(GeneralToggleRow("Play Sound", enabled));
++  rows->push_back({.label = "Sound",
++                   .value =
++                       [type] {
++                         const std::string path = Config::Get(GetSoundFileSetting(type));
++                         return (path.empty() ? "Built-in" : GetFileName(path)) + "  >";
++                       },
++                   .confirm =
++                       [type] {
++                         s_sound_type = type;
++                         ShowPage(Page::SoundFiles);
++                         return Action::None;
++                       }});
++  Row volume_row = GeneralNumberRow("Volume", volume, 0, 100, 5, "%");
++  volume_row.change = [change = volume_row.change, type](int direction) {
++    const Action action = change(direction);
++    AchievementManager::GetInstance().PlayTestSound(type);
++    return action;
++  };
++  rows->push_back(std::move(volume_row));
++  rows->push_back({.label = "Test Sound", .confirm = [type] {
++                     AchievementManager::GetInstance().PlayTestSound(type);
++                     return Action::None;
++                   }});
++}
++
++Row PreviewRow(void (*show_preview)())
++{
++  return {.label = "Show Preview", .confirm = [show_preview] {
++            show_preview();
++            return Action::None;
++          }};
++}
++
++std::vector<Row> CreateUnlockPopupPage()
++{
++  using Config::AchievementPopupPosition;
++  static constexpr std::array<std::pair<const char*, AchievementPopupPosition>, 6> POSITIONS{{
++      {"Top Left", AchievementPopupPosition::TopLeft},
++      {"Top Center", AchievementPopupPosition::TopCenter},
++      {"Top Right", AchievementPopupPosition::TopRight},
++      {"Bottom Left", AchievementPopupPosition::BottomLeft},
++      {"Bottom Center", AchievementPopupPosition::BottomCenter},
++      {"Bottom Right", AchievementPopupPosition::BottomRight},
++  }};
++  std::vector<Row> rows;
++  rows.push_back(GeneralToggleRow("Show Popup", Config::RA_UNLOCK_POPUP_ENABLED));
++  rows.push_back(GeneralChoiceRow("Position", Config::RA_UNLOCK_POPUP_POSITION, POSITIONS));
++  rows.push_back(GeneralNumberRow("Size", Config::RA_UNLOCK_POPUP_SIZE, 50, 200, 5, "%"));
++  rows.push_back(GeneralNumberRow("Opacity", Config::RA_UNLOCK_POPUP_OPACITY, 0, 100, 5, "%"));
++  rows.push_back(GeneralNumberRow("Duration", Config::RA_UNLOCK_POPUP_DURATION, 2, 15, 1, "s"));
++  rows.push_back(ColorRow(Config::RA_UNLOCK_POPUP_COLOR));
++  AddSoundRows(&rows, AchievementManager::SoundType::Unlock, Config::RA_UNLOCK_SOUND_ENABLED,
++               Config::RA_UNLOCK_SOUND_VOLUME);
++  rows.push_back(PreviewRow(&AchievementOverlay::PreviewUnlock));
++  return rows;
++}
++
++std::vector<Row> CreateSetCompletePopupPage()
++{
++  std::vector<Row> rows;
++  rows.push_back(GeneralToggleRow("Show Popup", Config::RA_SET_COMPLETE_POPUP_ENABLED));
++  rows.push_back(GeneralNumberRow("Size", Config::RA_SET_COMPLETE_POPUP_SIZE, 50, 150, 5, "%"));
++  rows.push_back(
++      GeneralNumberRow("Duration", Config::RA_SET_COMPLETE_POPUP_DURATION, 3, 30, 1, "s"));
++  rows.push_back(ColorRow(Config::RA_SET_COMPLETE_POPUP_COLOR));
++  AddSoundRows(&rows, AchievementManager::SoundType::SetComplete,
++               Config::RA_SET_COMPLETE_SOUND_ENABLED, Config::RA_SET_COMPLETE_SOUND_VOLUME);
++  rows.push_back(PreviewRow(&AchievementOverlay::PreviewSetComplete));
++  return rows;
++}
++
++std::vector<Row> CreateTrackersPage()
++{
++  std::vector<Row> rows;
++  rows.push_back(
++      GeneralToggleRow("Show Active Challenges", Config::RA_CHALLENGE_INDICATORS_ENABLED));
++  rows.push_back(GeneralToggleRow("Show Progress", Config::RA_PROGRESS_ENABLED));
++  rows.push_back(
++      GeneralToggleRow("Show Leaderboard Attempts", Config::RA_LEADERBOARD_TRACKER_ENABLED));
++  rows.push_back(GeneralNumberRow("Size", Config::RA_TRACKER_SIZE, 50, 200, 5, "%"));
++  rows.push_back(PreviewRow(&AchievementOverlay::PreviewTrackers));
++  return rows;
++}
++
++Row SoundFileRow(std::string label, std::string path)
++{
++  return {.label = std::move(label),
++          .value =
++              [path] {
++                const bool is_chosen = Config::Get(GetSoundFileSetting(s_sound_type)) == path;
++                return std::string(is_chosen ? "In use" : "");
++              },
++          .confirm =
++              [path] {
++                if (!path.empty() && !AchievementManager::IsUsableSound(path))
++                {
++                  s_notice = "This file can't be played. Choose an MP3 or WAV file.";
++                  return Action::None;
++                }
++                Config::SetBaseOrCurrent(GetSoundFileSetting(s_sound_type), path);
++                AchievementManager::GetInstance().PlayTestSound(s_sound_type);
++                return Action::None;
++              }};
++}
++
++std::vector<Row> CreateSoundFilesPage()
++{
++  const std::string directory = File::GetUserPath(D_SOUNDS_IDX);
++  File::CreateFullPath(directory);
++
++  std::vector<Row> rows;
++  rows.push_back(SoundFileRow("Built-in", ""));
++
++  static constexpr std::array<std::string_view, 2> EXTENSIONS{".mp3", ".wav"};
++  std::vector<std::string> files = Common::DoFileSearch(directory, EXTENSIONS, true);
++  std::ranges::sort(files);
++  // It may have been chosen in Dolphin's window, from any folder.
++  const std::string current = Config::Get(GetSoundFileSetting(s_sound_type));
++  if (!current.empty() && std::ranges::find(files, current) == files.end())
++    rows.push_back(SoundFileRow(GetFileName(current), current));
++  for (const std::string& file : files)
++    rows.push_back(SoundFileRow(GetFileName(file), file));
++  return rows;
++}
++#endif  // USE_RETRO_ACHIEVEMENTS
++
+ template <typename Function>
+ decltype(auto) VisitCheats(bool is_gecko, Function&& function)
+ {
+@@ -777,6 +1067,10 @@ void ShowPage(Page page)
+ {
+   if (s_page == Page::Main)
+     s_main_page_selected = s_selected;
++#ifdef USE_RETRO_ACHIEVEMENTS
++  if (s_page == Page::Achievements)
++    s_achievements.selected = s_selected;
++#endif  // USE_RETRO_ACHIEVEMENTS
+ 
+   s_page = page;
+   switch (page)
+@@ -804,6 +1098,26 @@ void ShowPage(Page page)
+   case Page::Guide:
+     s_rows = CreateGuidePage();
+     break;
++#ifdef USE_RETRO_ACHIEVEMENTS
++  case Page::Achievements:
++    s_rows = CreateAchievementsPage();
++    break;
++  case Page::AchievementSettings:
++    s_rows = CreateAchievementSettingsPage();
++    break;
++  case Page::UnlockPopup:
++    s_rows = CreateUnlockPopupPage();
++    break;
++  case Page::SetCompletePopup:
++    s_rows = CreateSetCompletePopupPage();
++    break;
++  case Page::Trackers:
++    s_rows = CreateTrackersPage();
++    break;
++  case Page::SoundFiles:
++    s_rows = CreateSoundFilesPage();
++    break;
++#endif  // USE_RETRO_ACHIEVEMENTS
+   }
+   s_first_visible = 0;
+   s_selected = page == Page::Main ? s_main_page_selected : 0;
+@@ -868,7 +1182,40 @@ void UpdateView()
+     view.hint = "Replacing keeps a copy of your cheats in this list of files.    B: Back";
+     view.is_wide = true;
+     break;
++#ifdef USE_RETRO_ACHIEVEMENTS
++  case Page::Achievements:
++    view.achievements = s_achievements;
++    view.achievements->selected = s_selected;
++    break;
++  case Page::AchievementSettings:
++    view.title = "Achievement Settings";
++    view.hint = "Hardcore can only be turned on before a game starts.    B: Back";
++    break;
++  case Page::UnlockPopup:
++    view.title = "Achievement Unlocked";
++    view.hint = "Left and Right: Change    A: Select    B: Back";
++    break;
++  case Page::SetCompletePopup:
++    view.title = "Set Completed";
++    view.hint = "Left and Right: Change    A: Select    B: Back";
++    break;
++  case Page::Trackers:
++    view.title = "Trackers";
++    view.hint = "Left and Right: Change    A: Select    B: Back";
++    break;
++  case Page::SoundFiles:
++    view.title = "Choose a Sound";
++    view.hint = "Put MP3 and WAV files in Load/Sounds in Dolphin's user folder.    B: Back";
++    break;
++#endif  // USE_RETRO_ACHIEVEMENTS
+   }
++#ifdef USE_RETRO_ACHIEVEMENTS
++  if (s_page >= Page::Achievements)
++  {
++    view.is_about_achievements = true;
++    view.is_wide = true;
++  }
++#endif  // USE_RETRO_ACHIEVEMENTS
+ 
+   if (!s_notice.empty())
+     view.hint = s_notice;
+@@ -917,11 +1264,41 @@ Page GetParentPage(Page page)
+     return Page::Cheats;
+   case Page::CheatFileMode:
+     return Page::CheatFiles;
++#ifdef USE_RETRO_ACHIEVEMENTS
++  case Page::AchievementSettings:
++    return Page::Achievements;
++  case Page::UnlockPopup:
++  case Page::SetCompletePopup:
++  case Page::Trackers:
++    return Page::AchievementSettings;
++  case Page::SoundFiles:
++    return s_sound_type == AchievementManager::SoundType::Unlock ? Page::UnlockPopup :
++                                                                   Page::SetCompletePopup;
++#endif  // USE_RETRO_ACHIEVEMENTS
+   default:
+     return Page::Main;
+   }
+ }
+ 
++void ShowParentPage()
++{
++#ifdef USE_RETRO_ACHIEVEMENTS
++  // Return to the achievement that was selected.
++  const Page page = s_page;
++  ShowPage(GetParentPage(page));
++  if (page == Page::AchievementSettings)
++    s_selected = std::min(s_achievements.selected, s_rows.size() - 1);
++  else if (page == Page::SetCompletePopup)
++    s_selected = 1;
++  else if (page == Page::Trackers)
++    s_selected = 2;
++  else if (page == Page::SoundFiles)
++    s_selected = std::ranges::find(s_rows, "Sound", &Row::label) - s_rows.begin();
++#else
++  ShowPage(GetParentPage(s_page));
++#endif  // USE_RETRO_ACHIEVEMENTS
++}
++
+ Action Press(u32 button)
+ {
+   const bool was_asked = std::exchange(s_asked, false);
+@@ -948,6 +1325,13 @@ Action Press(u32 button)
+     return Action::None;
+   case BUTTON_LEFT:
+   case BUTTON_RIGHT:
++#ifdef USE_RETRO_ACHIEVEMENTS
++    if (s_page == Page::Achievements)
++    {
++      ChangeAchievementSet(button == BUTTON_LEFT ? -1 : 1);
++      return Action::None;
++    }
++#endif  // USE_RETRO_ACHIEVEMENTS
+     if (s_page == Page::Cheats || s_page == Page::CheatFiles)
+     {
+       // The list can be long.
+@@ -971,13 +1355,25 @@ Action Press(u32 button)
+       return Action::None;
+     if (s_page == Page::Main)
+       return Action::Resume;
+-    ShowPage(GetParentPage(s_page));
++#ifdef USE_RETRO_ACHIEVEMENTS
++    if (s_page == Page::Achievements && s_started_with_achievements)
++      return Action::Resume;
++#endif  // USE_RETRO_ACHIEVEMENTS
++    ShowParentPage();
+     return Action::None;
+   case BUTTON_FAVORITE:
+     if (s_page == Page::Cheats)
+       ToggleFavorite();
++#ifdef USE_RETRO_ACHIEVEMENTS
++    if (s_page == Page::Achievements)
++      ShowPage(Page::AchievementSettings);
++#endif  // USE_RETRO_ACHIEVEMENTS
+     return Action::None;
+   case BUTTON_MOVE:
++#ifdef USE_RETRO_ACHIEVEMENTS
++    if (s_page == Page::Achievements)
++      ShowNextAchievementSection();
++#endif  // USE_RETRO_ACHIEVEMENTS
+     s_is_moving = s_page == Page::Cheats && s_selected < s_cheat_rows.size();
+     return Action::None;
+   default:
+@@ -1118,7 +1514,7 @@ u32 GetHeldButtons(Core::System& system)
+   return held;
+ }
+ 
+-void Open(u32 held_buttons)
++void Open(u32 held_buttons, StartPage start_page)
+ {
+   s_page = Page::Main;
+   s_selected = 0;
+@@ -1131,7 +1527,13 @@ void Open(u32 held_buttons)
+   s_ignored_buttons = held_buttons;
+   s_previous_buttons = 0;
+   RefreshSlot();
++#ifdef USE_RETRO_ACHIEVEMENTS
++  s_achievements = {.list = AchievementList::Load()};
++  s_started_with_achievements = start_page == StartPage::Achievements;
++  ShowPage(s_started_with_achievements ? Page::Achievements : Page::Main);
++#else
+   ShowPage(Page::Main);
++#endif  // USE_RETRO_ACHIEVEMENTS
+   UpdateView();
+   s_redraw_pending = false;
+   s_open = true;
+@@ -1150,6 +1552,24 @@ bool TakeCheatListChanged()
+   return std::exchange(s_cheats_need_refresh, false);
+ }
+ 
++bool TakeHardcoreModeChanged()
++{
++#ifdef USE_RETRO_ACHIEVEMENTS
++  return std::exchange(s_hardcore_mode_changed, false);
++#else
++  return false;
++#endif  // USE_RETRO_ACHIEVEMENTS
++}
++
++bool ArePopupsAbove()
++{
++#ifdef USE_RETRO_ACHIEVEMENTS
++  return s_open && AchievementOverlay::IsPreviewing();
++#else
++  return false;
++#endif  // USE_RETRO_ACHIEVEMENTS
++}
++
+ bool IsOpen()
+ {
+   return s_open;
+@@ -1239,6 +1659,9 @@ void ReleaseTextures()
+ {
+   s_picture_texture.reset();
+   s_picture.reset();
++#ifdef USE_RETRO_ACHIEVEMENTS
++  AchievementList::ReleaseTextures();
++#endif  // USE_RETRO_ACHIEVEMENTS
+ }
+ 
+ void Draw()
+@@ -1253,18 +1676,47 @@ void Draw()
+   if (s_view.rows.empty())
+     return;
+ 
++#ifdef USE_RETRO_ACHIEVEMENTS
++  if (s_view.achievements)
++  {
++    AchievementList::Draw(*s_view.achievements);
++    return;
++  }
++#endif  // USE_RETRO_ACHIEVEMENTS
++
+   constexpr ImU32 DIM_COLOR = IM_COL32(0, 0, 0, 110);
+-  constexpr ImU32 PANEL_COLOR = IM_COL32(18, 20, 26, 235);
+-  constexpr ImU32 LINE_COLOR = IM_COL32(255, 255, 255, 50);
+-  constexpr ImU32 SELECTED_COLOR = IM_COL32(48, 110, 190, 255);
+-  constexpr ImU32 TEXT_COLOR = IM_COL32(240, 240, 240, 255);
+-  constexpr ImU32 HINT_COLOR = IM_COL32(185, 190, 200, 255);
+   constexpr ImU32 STAR_COLOR = IM_COL32(255, 200, 60, 255);
+-  constexpr ImU32 DISABLED_COLOR = IM_COL32(125, 130, 140, 255);
++  ImU32 panel_color = IM_COL32(18, 20, 26, 235);
++  ImU32 line_color = IM_COL32(255, 255, 255, 50);
++  ImU32 selected_color = IM_COL32(48, 110, 190, 255);
++  ImU32 selected_text_color = IM_COL32(240, 240, 240, 255);
++  ImU32 title_color = IM_COL32(240, 240, 240, 255);
++  ImU32 text_color = IM_COL32(240, 240, 240, 255);
++  ImU32 hint_color = IM_COL32(185, 190, 200, 255);
++  ImU32 disabled_color = IM_COL32(125, 130, 140, 255);
+ 
+   // Drawn behind other windows, which keeps messages readable.
+   ImDrawList* const draw_list = ImGui::GetBackgroundDrawList();
+-  ImFont* const font = ImGui::GetFont();
++  ImFont* font = ImGui::GetFont();
++  ImFont* title_font = font;
++  float rounding = 1.0f;
++#ifdef USE_RETRO_ACHIEVEMENTS
++  if (s_view.is_about_achievements)
++  {
++    using namespace AchievementOverlay;
++    panel_color = Color(INK, 0.95f);
++    line_color = Color(PURPLE);
++    selected_color = Color(YELLOW);
++    selected_text_color = Color(INK);
++    title_color = Color(YELLOW);
++    text_color = Color(TEXT);
++    hint_color = Color(TEXT_SOFT);
++    disabled_color = Color(PURPLE_LIGHT);
++    font = Canvas::TextFont();
++    title_font = Canvas::TitleFont();
++    rounding = 0.0f;
++  }
++#endif  // USE_RETRO_ACHIEVEMENTS
+   const ImVec2 screen = ImGui::GetIO().DisplaySize;
+ 
+   // Everything is relative to the text, which is made to fit the window.
+@@ -1289,10 +1741,10 @@ void Draw()
+     return font->CalcTextSizeA(size, FLT_MAX, 0.0f, text.c_str()).x;
+   };
+   const auto add_text = [&](float x, float y, float size, ImU32 color, const std::string& text,
+-                            float max_x) {
++                            float max_x, ImFont* text_font = nullptr) {
+     const ImVec4 clip{x, y, max_x, y + size * 1.5f};
+-    draw_list->AddText(font, size, ImVec2(std::floor(x), std::floor(y)), color, text.c_str(),
+-                       nullptr, 0.0f, &clip);
++    draw_list->AddText(text_font ? text_font : font, size, ImVec2(std::floor(x), std::floor(y)),
++                       color, text.c_str(), nullptr, 0.0f, &clip);
+   };
+ 
+   // Fonts don't always have a star.
+@@ -1308,13 +1760,21 @@ void Draw()
+   };
+ 
+   draw_list->AddRectFilled(ImVec2(0.0f, 0.0f), screen, DIM_COLOR);
+-  draw_list->AddRectFilled(top_left, ImVec2(top_left.x + width, top_left.y + height), PANEL_COLOR,
+-                           text_size * 0.4f);
++  const ImVec2 bottom_right{top_left.x + width, top_left.y + height};
++  draw_list->AddRectFilled(top_left, bottom_right, panel_color, text_size * 0.4f * rounding);
++#ifdef USE_RETRO_ACHIEVEMENTS
++  if (s_view.is_about_achievements)
++  {
++    draw_list->AddRect(top_left, bottom_right,
++                       AchievementOverlay::Color(AchievementOverlay::PURPLE_LIGHT), 0.0f, 0,
++                       std::max(std::round(text_size * 0.15f), 1.0f));
++  }
++#endif  // USE_RETRO_ACHIEVEMENTS
+ 
+   float y = top_left.y + padding;
+-  add_text(left, y, std::floor(text_size * 1.2f), TEXT_COLOR, s_view.title, right);
++  add_text(left, y, std::floor(text_size * 1.2f), title_color, s_view.title, right, title_font);
+   y = std::floor(y + text_size * 1.7f);
+-  draw_list->AddLine(ImVec2(left, y), ImVec2(right, y), LINE_COLOR);
++  draw_list->AddLine(ImVec2(left, y), ImVec2(right, y), line_color);
+   y = std::floor(y + text_size * 0.4f);
+ 
+   for (size_t i = 0; i < s_view.rows.size(); ++i)
+@@ -1324,15 +1784,15 @@ void Draw()
+     if (selected)
+     {
+       draw_list->AddRectFilled(ImVec2(left - padding * 0.5f, y),
+-                               ImVec2(right + padding * 0.5f, y + row_height), SELECTED_COLOR,
+-                               text_size * 0.25f);
++                               ImVec2(right + padding * 0.5f, y + row_height), selected_color,
++                               text_size * 0.25f * rounding);
+     }
+ 
+     const std::string value =
+         selected && row.can_change ? fmt::format("<  {}  >", row.value) : row.value;
+     const float value_x = right - get_width(value, text_size);
+     const float text_y = y + (row_height - text_size) / 2.0f;
+-    const ImU32 color = row.enabled ? TEXT_COLOR : DISABLED_COLOR;
++    const ImU32 color = !row.enabled ? disabled_color : selected ? selected_text_color : text_color;
+     float label_x = left;
+     if (row.favorite)
+     {
+@@ -1352,16 +1812,16 @@ void Draw()
+     const float bar_top = y - bar_height;
+     const float row_part = bar_height / s_view.row_count;
+     const float thumb_top = bar_top + row_part * s_view.first_row;
+-    draw_list->AddRectFilled(ImVec2(bar_left, bar_top), ImVec2(bar_right, y), LINE_COLOR);
++    draw_list->AddRectFilled(ImVec2(bar_left, bar_top), ImVec2(bar_right, y), line_color);
+     draw_list->AddRectFilled(ImVec2(bar_left, thumb_top),
+                              ImVec2(bar_right, thumb_top + row_part * s_view.rows.size()),
+-                             HINT_COLOR);
++                             hint_color);
+   }
+ 
+   y = std::floor(y + text_size * 0.4f);
+-  draw_list->AddLine(ImVec2(left, y), ImVec2(right, y), LINE_COLOR);
++  draw_list->AddLine(ImVec2(left, y), ImVec2(right, y), line_color);
+   y += text_size * 0.5f;
+-  add_text(left, y, std::floor(text_size * 0.75f), HINT_COLOR, s_view.hint, right);
++  add_text(left, y, std::floor(text_size * 0.75f), hint_color, s_view.hint, right);
+ 
+   UpdatePicture(s_view.slot.screenshot);
+   if (!s_view.has_slot)
+@@ -1382,9 +1842,9 @@ void Draw()
+ 
+   draw_list->AddRectFilled(slot_top_left,
+                            ImVec2(slot_top_left.x + slot_width, slot_top_left.y + slot_height),
+-                           PANEL_COLOR, text_size * 0.4f);
++                           panel_color, text_size * 0.4f);
+   y = slot_top_left.y + padding;
+-  add_text(slot_left, y, text_size, TEXT_COLOR, s_view.slot_title, slot_right);
++  add_text(slot_left, y, text_size, text_color, s_view.slot_title, slot_right);
+   y = std::floor(y + text_size * 1.6f);
+   const ImVec2 picture_end{slot_right, y + picture_height};
+   if (s_picture_texture)
+@@ -1409,11 +1869,11 @@ void Draw()
+     {
+       const std::string text = "No screenshot";
+       add_text(slot_left + (picture_width - get_width(text, text_size)) / 2.0f,
+-               y + (picture_height - text_size) / 2.0f, text_size, DISABLED_COLOR, text,
++               y + (picture_height - text_size) / 2.0f, text_size, disabled_color, text,
+                slot_right);
+     }
+   }
+   y = std::floor(picture_end.y + text_size * 0.5f);
+-  add_text(slot_left, y, std::floor(text_size * 0.8f), HINT_COLOR, s_view.slot.info, slot_right);
++  add_text(slot_left, y, std::floor(text_size * 0.8f), hint_color, s_view.slot.info, slot_right);
+ }
+ }  // namespace QuickMenu
+diff --git a/Source/Core/VideoCommon/QuickMenu.h b/Source/Core/VideoCommon/QuickMenu.h
+index cbfc490..7453972 100644
+--- a/Source/Core/VideoCommon/QuickMenu.h
++++ b/Source/Core/VideoCommon/QuickMenu.h
+@@ -49,13 +49,24 @@ enum class Action
+ // The buttons that are held on any emulated controller, or on the keyboard.
+ u32 GetHeldButtons(Core::System& system);
+ 
+-void Open(u32 held_buttons);
++enum class StartPage
++{
++  Main,
++  // Going back from this page resumes the game.
++  Achievements,
++};
++void Open(u32 held_buttons, StartPage start_page = StartPage::Main);
+ void Close();
+ bool IsOpen();
+ // Without input, buttons that are held once it returns have to be released first.
+ Action Update(u32 held_buttons, bool has_input);
+ // Whether the menu has saved changes to the game's list of cheats since the last call.
+ bool TakeCheatListChanged();
++// The same for hardcore mode, which the menu can only turn off.
++bool TakeHardcoreModeChanged();
++
++// Whether the video thread should draw popups over the menu, because they are a preview.
++bool ArePopupsAbove();
+ 
+ // Draws the paused game again, with the menu if it is open.
+ void Redraw();
+-- 
+2.43.0
+

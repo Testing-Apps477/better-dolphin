@@ -46,7 +46,7 @@ X marks a cheat as a favorite, which keeps it at the top. Y picks a cheat up, up
 
 *Load Cheat File* reads `.ini`, `.txt`, `.cht` and `.gct` files. The quick menu lists the ones in the `Cheats` folder of Dolphin's user folder, and the cheat lists have a button to choose any file. The cheats are added to those of the game, or replace them. Replacing first saves a copy in `Cheats/Backup`, which can be loaded the same way. New cheats start turned off. Text files that don't name their type are read as Gecko codes, except in the *AR Codes* list.
 
-It saves and loads states, shows the screenshot of the selected slot, and changes graphics, sound and speed. Changes to graphics show when the game continues. They are saved for that game only, like the ones in its *Properties*, and *Use General Settings* removes them again. It isn't available during NetPlay.
+It saves and loads states, shows the screenshot of the selected slot, and changes graphics, sound and speed, and has the list of achievements. Changes to graphics show when the game continues. They are saved for that game only, like the ones in its *Properties*, and *Use General Settings* removes them again. It isn't available during NetPlay.
 
 ### Save states
 
@@ -58,12 +58,21 @@ Save states keep working when this version is updated, as long as it stays on th
 
 ### Achievements
 
-*Tools > Achievements > Notifications* sets how achievements show up in the game. The previews need a running game, the sounds can be tested any time.
+*Achievements* in the quick menu lists the achievements of the game over the paused game, with the badge, points, progress and date of each. *Open Achievements* in the hotkeys opens the list directly, on a keyboard with Alt+A, and closes it again. A gamepad has no button for it until you choose one in the hotkeys.
+
+In the list, left and right switch between the sets of a game that has subsets, Y jumps to the next group (*Almost there*, *Locked* and *Unlocked*), A shows the full description, X opens the settings, and B goes back.
+
+Sign in under *Tools > Achievements* before you start a game. Dolphin's own window for achievements, which that menu item still opens, also has the leaderboards. During NetPlay, the hotkey opens that window, because the quick menu isn't available then.
+
+*Settings* in the list, or *Tools > Achievements > Notifications*, set how achievements show up in the game:
 
 - **Achievement Unlocked:** a popup with the badge, name, description and points. Position, size, opacity, duration and color can be changed.
 - **Set Completed:** a large card for finishing all achievements of a set, with your points and time played. It also appears for subsets. A, B, X or Y closes it early.
-- **Sounds:** both have their own sound and volume. *Choose MP3 or WAV* takes any file of these types, of which the first 20 seconds are played. The file is played from where it is, so don't move it.
+- **Sounds:** both have their own sound and volume. In the list's settings, choose from the MP3 and WAV files in the `Load/Sounds` folder of Dolphin's user folder. *Choose MP3 or WAV* in Dolphin's window takes a file from anywhere, and plays it from where it is, so don't move it. The first 20 seconds are played.
 - **Trackers:** at the bottom right, the badge of an achievement that is being tracked flashes with its name, then only the badge stays until the attempt ends. Achievements that count something show their progress for a moment. Only achievements that their author marked as a challenge, or that count something, tell Dolphin that they are being tracked.
+- **Sign-In and Game Messages:** a popup when a game starts, with what you have earned in it, and when the connection to RetroAchievements is lost or back.
+
+The previews show over the menu. In Dolphin's window, they need a running game.
 
 ### Guide
 
