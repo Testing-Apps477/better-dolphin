@@ -28,14 +28,17 @@ In *Graphics > Enhancements*, under **Scene Effects**, turn on the effects that 
 | Y (top button) | Quick menu |
 | A (bottom button) | Pause |
 | X (left button) | Screenshot |
-| R trigger | Fast forward |
+| R trigger | Fast forward on / off |
 | R / L shoulder button | Save / load the selected slot |
 | D-pad left / right | Select the previous / next slot |
 | B (right button) | Show or hide the guide |
 | D-pad up / down | Next page of the guide / scroll it |
 | L trigger | Hints and spoilers of the guide |
 
-A Wii Remote uses − as the button to hold, then + to stop, HOME for the quick menu, A to pause, B to fast forward, 2 to save and 1 to load.
+A Wii Remote uses − as the button to hold, then + to stop, HOME for the quick menu, A to pause, B to turn fast forward on or off, 2 to save and 1 to load.
+
+Fast forward is the hotkey *Disable Emulation Speed Limit*. In official Dolphin, it only works while you hold it. Here, one press turns it on and the next one off, in GameCube and Wii games. It is off again when you start a game.
+
 ### Quick menu
 
 *Open Quick Menu* in the hotkeys pauses the game and shows a menu over it: hold Back and press Y (the top button) on a gamepad, − and HOME on a Wii Remote, or press Ctrl+M on a keyboard. Move with the D-pad or stick, A selects and B goes back. The arrow keys, Enter and Escape work too. It uses the buttons that are set for the game's emulated controllers, so it can't be used with a Wii Remote that is set to *Real Wii Remote*.
