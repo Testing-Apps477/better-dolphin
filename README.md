@@ -43,7 +43,7 @@ X marks a cheat as a favorite, which keeps it at the top. Y picks a cheat up, up
 
 *Load Cheat File* reads `.ini`, `.txt`, `.cht` and `.gct` files. The quick menu lists the ones in the `Cheats` folder of Dolphin's user folder, and the cheat lists have a button to choose any file. The cheats are added to those of the game, or replace them. Replacing first saves a copy in `Cheats/Backup`, which can be loaded the same way. New cheats start turned off. Text files that don't name their type are read as Gecko codes, except in the *AR Codes* list.
 
-It saves and loads states, shows the screenshot of the selected slot, and changes graphics, sound and speed. Changes to graphics show when the game continues. It isn't available during NetPlay.
+It saves and loads states, shows the screenshot of the selected slot, and changes graphics, sound and speed. Changes to graphics show when the game continues. They are saved for that game only, like the ones in its *Properties*, and *Use General Settings* removes them again. It isn't available during NetPlay.
 
 ### Save states
 
