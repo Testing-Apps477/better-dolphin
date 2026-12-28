@@ -1,0 +1,380 @@
+From 5435db2d11b4da0779dd26a147b14fe2e60f823f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 01:55:19 +0000
+Subject: [PATCH] VideoCommon: Save the quick menu's graphics settings for the
+ game only
+
+They were saved as general settings, or not at all if the game already
+had its own. A new row goes back to the general settings.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPq53mFqkKrEJzKDShC
+---
+ Source/Core/Common/Config/Layer.h             |   6 +
+ .../Core/ConfigLoaders/GameConfigLoader.cpp   |  41 ++++--
+ .../Core/ConfigLoaders/GameConfigLoader.h     |   6 +
+ Source/Core/VideoCommon/QuickMenu.cpp         | 134 ++++++++++++++----
+ 4 files changed, 151 insertions(+), 36 deletions(-)
+
+diff --git a/Source/Core/Common/Config/Layer.h b/Source/Core/Common/Config/Layer.h
+index 3234cc0..95819b5 100644
+--- a/Source/Core/Common/Config/Layer.h
++++ b/Source/Core/Common/Config/Layer.h
+@@ -154,6 +154,12 @@ public:
+ 
+   void MarkAsDirty() { m_is_dirty = true; }
+ 
++  // For a value that the caller writes to the file of the layer itself, or deletes from it
++  void SetWithoutSaving(const Location& location, std::optional<std::string> new_value)
++  {
++    m_map.insert_or_assign(location, std::move(new_value));
++  }
++
+   Section GetSection(System system, const std::string& section);
+   ConstSection GetSection(System system, const std::string& section) const;
+ 
+diff --git a/Source/Core/Core/ConfigLoaders/GameConfigLoader.cpp b/Source/Core/Core/ConfigLoaders/GameConfigLoader.cpp
+index be3da4d..6f78a5f 100644
+--- a/Source/Core/Core/ConfigLoaders/GameConfigLoader.cpp
++++ b/Source/Core/Core/ConfigLoaders/GameConfigLoader.cpp
+@@ -172,6 +172,20 @@ static SectionKey GetINILocationFromConfig(const Location& location)
+   return {Config::GetSystemName(location.system) + "." + location.section, location.key};
+ }
+ 
++// Returns the file that settings are saved to.
++static std::string GetLocalGameIniPath(const std::string& id, u16 revision)
++{
++  // Try to save to the revision specific INI first, if it exists.
++  const std::string gameini_with_rev =
++      fmt::format("{}{}r{}.ini", File::GetUserPath(D_GAMESETTINGS_IDX), id, revision);
++  if (File::Exists(gameini_with_rev))
++    return gameini_with_rev;
++
++  // Otherwise, save to the game INI. We don't try any INI broader than that because it will
++  // likely cause issues with cheat codes and game patches.
++  return fmt::format("{}{}.ini", File::GetUserPath(D_GAMESETTINGS_IDX), id);
++}
++
+ // INI Game layer configuration loader
+ class INIGameConfigLayerLoader final : public Config::ConfigLayerLoader
+ {
+@@ -309,19 +323,24 @@ void INIGameConfigLayerLoader::Save(Config::Layer* layer)
+     }
+   }
+ 
+-  // Try to save to the revision specific INI first, if it exists.
+-  const std::string gameini_with_rev =
+-      fmt::format("{}{}r{}.ini", File::GetUserPath(D_GAMESETTINGS_IDX), m_id, m_revision);
+-  if (File::Exists(gameini_with_rev))
++  ini.Save(GetLocalGameIniPath(m_id, m_revision));
++}
++
++bool SaveLocalGameSettings(const std::string& id, u16 revision,
++                           const std::map<Config::Location, std::optional<std::string>>& settings)
++{
++  const std::string path = GetLocalGameIniPath(id, revision);
++  Common::IniFile ini;
++  ini.Load(path);
++  for (const auto& [location, value] : settings)
+   {
+-    ini.Save(gameini_with_rev);
+-    return;
++    const auto [section, key] = GetINILocationFromConfig(location);
++    if (value)
++      ini.GetOrCreateSection(section)->Set(key, *value);
++    else
++      ini.DeleteKey(section, key);
+   }
+-
+-  // Otherwise, save to the game INI. We don't try any INI broader than that because it will
+-  // likely cause issues with cheat codes and game patches.
+-  const std::string gameini = fmt::format("{}{}.ini", File::GetUserPath(D_GAMESETTINGS_IDX), m_id);
+-  ini.Save(gameini);
++  return ini.Save(path);
+ }
+ 
+ // Loader generation
+diff --git a/Source/Core/Core/ConfigLoaders/GameConfigLoader.h b/Source/Core/Core/ConfigLoaders/GameConfigLoader.h
+index b907fe2..174e006 100644
+--- a/Source/Core/Core/ConfigLoaders/GameConfigLoader.h
++++ b/Source/Core/Core/ConfigLoaders/GameConfigLoader.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -10,6 +11,7 @@
+ #include <vector>
+ 
+ #include "Common/CommonTypes.h"
++#include "Common/Config/ConfigInfo.h"
+ 
+ namespace Config
+ {
+@@ -24,4 +26,8 @@ std::unique_ptr<Config::ConfigLayerLoader> GenerateGlobalGameConfigLoader(const
+                                                                           u16 revision);
+ std::unique_ptr<Config::ConfigLayerLoader> GenerateLocalGameConfigLoader(const std::string& id,
+                                                                          u16 revision);
++
++// Writes only these settings to the user's INI file of the game. Those without a value are deleted.
++bool SaveLocalGameSettings(const std::string& id, u16 revision,
++                           const std::map<Config::Location, std::optional<std::string>>& settings);
+ }  // namespace ConfigLoaders
+diff --git a/Source/Core/VideoCommon/QuickMenu.cpp b/Source/Core/VideoCommon/QuickMenu.cpp
+index f27fdd2..30877a4 100644
+--- a/Source/Core/VideoCommon/QuickMenu.cpp
++++ b/Source/Core/VideoCommon/QuickMenu.cpp
+@@ -4,15 +4,19 @@
+ #include "VideoCommon/QuickMenu.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <cfloat>
+ #include <chrono>
+ #include <cmath>
+ #include <functional>
++#include <map>
+ #include <memory>
+ #include <mutex>
+ #include <numbers>
++#include <optional>
+ #include <string>
++#include <type_traits>
+ #include <utility>
+ #include <vector>
+ 
+@@ -22,6 +26,8 @@
+ #include "AudioCommon/AudioCommon.h"
+ 
+ #include "Common/Config/Config.h"
++#include "Common/Config/Layer.h"
++#include "Common/StringUtil.h"
+ 
+ #include "Core/AchievementManager.h"
+ #include "Core/ActionReplay.h"
+@@ -29,6 +35,7 @@
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Config/WiimoteSettings.h"
++#include "Core/ConfigLoaders/GameConfigLoader.h"
+ #include "Core/ConfigManager.h"
+ #include "Core/Core.h"
+ #include "Core/GeckoCode.h"
+@@ -79,7 +86,7 @@ enum class Page
+ };
+ 
+ // Longer pages scroll.
+-constexpr size_t MAX_VISIBLE_ROWS = 12;
++constexpr size_t MAX_VISIBLE_ROWS = 13;
+ 
+ struct Row
+ {
+@@ -152,6 +159,9 @@ Clock::time_point s_next_repeat;
+ u32 s_slot = 0;
+ State::SlotPreview s_slot_preview;
+ Clock::time_point s_next_slot_refresh;
++std::string s_game_id;
++u16 s_game_revision = 0;
++std::map<Config::Location, std::optional<std::string>> s_changed_settings;
+ CheatFile::Cheats s_cheats;
+ std::vector<CheatRow> s_cheat_rows;
+ bool s_cheats_changed = false;
+@@ -173,10 +183,73 @@ std::string OnOff(bool value)
+   return value ? "On" : "Off";
+ }
+ 
++// The settings of the graphics page
++const std::array GRAPHICS_SETTINGS{
++    &Config::GFX_EFB_SCALE.GetLocation(),
++    &Config::GFX_ASPECT_RATIO.GetLocation(),
++    &Config::GFX_HIRES_TEXTURES.GetLocation(),
++    &Config::GFX_HIRES_MATERIAL_MAPS.GetLocation(),
++    &Config::GFX_SCENE_OCCLUSION.GetLocation(),
++    &Config::GFX_SCENE_OCCLUSION_STRENGTH.GetLocation(),
++    &Config::GFX_SURFACE_SHINE.GetLocation(),
++    &Config::GFX_SURFACE_SHINE_STRENGTH.GetLocation(),
++    &Config::GFX_SCENE_BLOOM.GetLocation(),
++    &Config::GFX_SCENE_BLOOM_STRENGTH.GetLocation(),
++    &Config::GFX_SCENE_SUN_RAYS.GetLocation(),
++    &Config::GFX_SCENE_SUN_RAYS_STRENGTH.GetLocation(),
++    &Config::GFX_SCENE_VIBRANCE.GetLocation(),
++    &Config::GFX_SCENE_VIBRANCE_STRENGTH.GetLocation(),
++    &Config::GFX_SCENE_VIGNETTE.GetLocation(),
++    &Config::GFX_SCENE_VIGNETTE_STRENGTH.GetLocation(),
++    &Config::GFX_SCENE_TONE_MAPPING.GetLocation(),
++    &Config::GFX_SCENE_TONE_MAPPING_STRENGTH.GetLocation(),
++    &Config::GFX_SHOW_FPS.GetLocation(),
++};
++
++// Changes the setting for the running game only. Without a value, the general setting is used
++// again.
++void SetForGame(const Config::Location& location, std::optional<std::string> value)
++{
++  const auto game_layer = Config::GetLayer(Config::LayerType::LocalGame);
++  if (!game_layer)
++    return;
++
++  // Hotkeys may have changed it for the current session, which would hide the new value.
++  if (const auto layer = Config::GetLayer(Config::LayerType::CurrentRun))
++    layer->DeleteKey(location);
++  game_layer->SetWithoutSaving(location, value);
++  s_changed_settings.insert_or_assign(location, std::move(value));
++  Config::OnConfigChanged();
++}
++
++template <typename T>
++void SetForGame(const Config::Info<T>& setting, const std::type_identity_t<T>& value)
++{
++  SetForGame(setting.GetLocation(), std::optional<std::string>(ValueToString(value)));
++}
++
++// Done when the menu is closed, so that holding a button doesn't write the file many times.
++void SaveChangedSettings()
++{
++  if (s_changed_settings.empty())
++    return;
++
++  ConfigLoaders::SaveLocalGameSettings(s_game_id, s_game_revision, s_changed_settings);
++  s_changed_settings.clear();
++}
++
++bool HasGraphicsForGame()
++{
++  const auto layer = Config::GetLayer(Config::LayerType::LocalGame);
++  return layer && std::ranges::any_of(GRAPHICS_SETTINGS, [&](const Config::Location* location) {
++           return layer->Exists(*location);
++         });
++}
++
+ Row ToggleRow(std::string label, const Config::Info<bool>& setting)
+ {
+   const auto toggle = [&setting] {
+-    Config::SetBaseOrCurrent(setting, !Config::Get(setting));
++    SetForGame(setting, !Config::Get(setting));
+     return Action::None;
+   };
+   return {.label = std::move(label),
+@@ -201,22 +274,21 @@ Row EffectRow(std::string label, const Config::Info<bool>& enabled,
+                 if (!Config::Get(enabled))
+                 {
+                   if (direction > 0)
+-                    Config::SetBaseOrCurrent(enabled, true);
++                    SetForGame(enabled, true);
+                 }
+                 else if (direction < 0 && current <= STEP)
+                 {
+-                  Config::SetBaseOrCurrent(enabled, false);
++                  SetForGame(enabled, false);
+                 }
+                 else
+                 {
+-                  Config::SetBaseOrCurrent(strength,
+-                                           std::clamp(current + direction * STEP, 0, maximum));
++                  SetForGame(strength, std::clamp(current + direction * STEP, 0, maximum));
+                 }
+                 return Action::None;
+               },
+           .confirm =
+               [&enabled] {
+-                Config::SetBaseOrCurrent(enabled, !Config::Get(enabled));
++                SetForGame(enabled, !Config::Get(enabled));
+                 return Action::None;
+               }};
+ }
+@@ -287,22 +359,21 @@ std::string GetAspectRatioName(AspectMode mode)
+ std::vector<Row> CreateGraphicsPage()
+ {
+   std::vector<Row> rows;
+-  rows.push_back({.label = "Internal Resolution",
+-                  .value =
+-                      [] {
+-                        const int scale = Config::Get(Config::GFX_EFB_SCALE);
+-                        return scale == EFB_SCALE_AUTO_INTEGRAL ? "Auto" :
+-                                                                  fmt::format("{}x", scale);
+-                      },
+-                  .change =
+-                      [](int direction) {
+-                        const int scale = Config::Get(Config::GFX_EFB_SCALE);
+-                        const int maximum = std::max(Config::Get(Config::GFX_MAX_EFB_SCALE), scale);
+-                        Config::SetBaseOrCurrent(
+-                            Config::GFX_EFB_SCALE,
+-                            std::clamp(scale + direction, int(EFB_SCALE_AUTO_INTEGRAL), maximum));
+-                        return Action::None;
+-                      }});
++  rows.push_back(
++      {.label = "Internal Resolution",
++       .value =
++           [] {
++             const int scale = Config::Get(Config::GFX_EFB_SCALE);
++             return scale == EFB_SCALE_AUTO_INTEGRAL ? "Auto" : fmt::format("{}x", scale);
++           },
++       .change =
++           [](int direction) {
++             const int scale = Config::Get(Config::GFX_EFB_SCALE);
++             const int maximum = std::max(Config::Get(Config::GFX_MAX_EFB_SCALE), scale);
++             SetForGame(Config::GFX_EFB_SCALE,
++                        std::clamp(scale + direction, int(EFB_SCALE_AUTO_INTEGRAL), maximum));
++             return Action::None;
++           }});
+   rows.push_back({.label = "Aspect Ratio",
+                   .value = [] { return GetAspectRatioName(Config::Get(Config::GFX_ASPECT_RATIO)); },
+                   .change =
+@@ -311,7 +382,7 @@ std::vector<Row> CreateGraphicsPage()
+                         constexpr int COUNT = int(AspectMode::Stretch) + 1;
+                         const int mode = int(Config::Get(Config::GFX_ASPECT_RATIO));
+                         const int new_mode = mode >= COUNT ? 0 : (mode + direction + COUNT) % COUNT;
+-                        Config::SetBaseOrCurrent(Config::GFX_ASPECT_RATIO, AspectMode(new_mode));
++                        SetForGame(Config::GFX_ASPECT_RATIO, AspectMode(new_mode));
+                         return Action::None;
+                       }});
+   rows.push_back(ToggleRow("Custom Textures", Config::GFX_HIRES_TEXTURES));
+@@ -331,6 +402,16 @@ std::vector<Row> CreateGraphicsPage()
+   rows.push_back(EffectRow("Tone Mapping", Config::GFX_SCENE_TONE_MAPPING,
+                            Config::GFX_SCENE_TONE_MAPPING_STRENGTH, 100));
+   rows.push_back(ToggleRow("Show FPS", Config::GFX_SHOW_FPS));
++  rows.push_back({.label = "Use General Settings",
++                  .confirm =
++                      [] {
++                        for (const Config::Location* location : GRAPHICS_SETTINGS)
++                          SetForGame(*location, std::nullopt);
++                        s_selected = 0;
++                        return Action::None;
++                      },
++                  .enabled = HasGraphicsForGame,
++                  .ask_first = true});
+   return rows;
+ }
+ 
+@@ -638,7 +719,7 @@ void UpdateView()
+     break;
+   case Page::Graphics:
+     view.title = "Graphics";
+-    view.hint = "Changes show when you resume.    B: Back";
++    view.hint = "Only for this game. Shows when you resume.    B: Back";
+     break;
+   case Page::Sound:
+     view.title = "Sound and Speed";
+@@ -922,6 +1003,8 @@ void Open(u32 held_buttons)
+   s_main_page_selected = 0;
+   s_asked = false;
+   s_notice.clear();
++  s_game_id = SConfig::GetInstance().GetGameID();
++  s_game_revision = SConfig::GetInstance().GetRevision();
+   s_ignored_buttons = held_buttons;
+   s_previous_buttons = 0;
+   RefreshSlot();
+@@ -936,6 +1019,7 @@ void Close()
+   s_open = false;
+   StopMovingCheat();
+   ApplyCheats();
++  SaveChangedSettings();
+ }
+ 
+ bool TakeCheatListChanged()
+-- 
+2.43.0
+
