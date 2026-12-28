@@ -31,6 +31,9 @@ In *Graphics > Enhancements*, under **Scene Effects**, turn on the effects that 
 | R trigger | Fast forward |
 | R / L shoulder button | Save / load the selected slot |
 | D-pad left / right | Select the previous / next slot |
+| B (right button) | Show or hide the guide |
+| D-pad up / down | Next page of the guide / scroll it |
+| L trigger | Hints and spoilers of the guide |
 
 A Wii Remote uses − as the button to hold, then + to stop, HOME for the quick menu, A to pause, B to fast forward, 2 to save and 1 to load.
 ### Quick menu
@@ -61,6 +64,25 @@ Save states keep working when this version is updated, as long as it stays on th
 - **Set Completed:** a large card for finishing all achievements of a set, with your points and time played. It also appears for subsets. A, B, X or Y closes it early.
 - **Sounds:** both have their own sound and volume. *Choose MP3 or WAV* takes any file of these types, of which the first 20 seconds are played. The file is played from where it is, so don't move it.
 - **Trackers:** at the bottom right, the badge of an achievement that is being tracked flashes with its name, then only the badge stays until the attempt ends. Achievements that count something show their progress for a moment. Only achievements that their author marked as a challenge, or that count something, tell Dolphin that they are being tracked.
+
+### Guide
+
+*Super Mario Sunshine* has a guide to its 148 achievements, which shows in a corner of the game. It follows what you do in the game and has four pages:
+
+1. What you can do now, in this episode or area
+2. What is left to collect in the area, and what its other episodes are needed for
+3. The achievements that can be missed
+4. A map of the Blue Coins near you. A ring is a coin that has to be uncovered first, and a small arrow means higher up or lower down.
+
+On a keyboard, Ctrl+G shows or hides it, Ctrl+N turns the page, Ctrl+J scrolls, and Ctrl+H shows hints and story spoilers. For a gamepad, see *Hotkeys* above. All of them can be changed under *General* in the hotkeys. *Guide* in the quick menu has the same functions, and sets the corner, size and opacity.
+
+When you arrive somewhere with an achievement that you could miss there, a warning shows for a moment, even if the guide is hidden. What you have earned is only known while you are signed in to RetroAchievements.
+
+**On a second display:** turn on *Use a Second Display* in *Guide* in the quick menu. While a display is connected that the game isn't on, the guide fills it, and moves back into the game when that display is gone. Warnings, popups and trackers stay with the game. Tap an achievement for its hint. The game keeps getting your controller's input while you do. With several displays, it uses the one that was connected last, or the one you choose.
+
+For a tablet that streams from this PC with Apollo and Artemis, use Apollo's virtual display, and set Windows to *Extend* (Windows key + P), not *Duplicate*. If the virtual display becomes the main one, choose your monitor as the main display in the display settings of Windows. Apollo removes the virtual display once the streamed app is quit, so the guide may stay there if you only disconnect. *Use a Second Display* brings it back at any time.
+
+The guides are the files in `Sys/Guides`. Each game also needs code in Dolphin that reads its progress.
 
 ### Settings file
 
