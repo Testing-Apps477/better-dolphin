@@ -1,0 +1,217 @@
+From cb5f7aff638a7d69fd5e873b513eddf7d4c106f4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 22:51:21 +0000
+Subject: [PATCH] Core: Make the speed limit hotkey a toggle
+
+Upstream only disables the emulation speed limit while the hotkey is held. A press now turns it
+off or on until the next press or the start of another game. Hotkeys that were already made a
+toggle with an expression keep working with one press.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPnWeonvLTx6PsVPKQE
+---
+ Source/Core/Core/Core.cpp                 |  5 ++-
+ Source/Core/Core/HotkeyManager.cpp        | 18 ++++++++
+ Source/Core/Core/HotkeyManager.h          |  2 +
+ Source/Core/DolphinQt/HotkeyScheduler.cpp | 53 ++++++++++++++++-------
+ Source/Core/VideoCommon/QuickMenu.cpp     | 12 ++++-
+ 5 files changed, 72 insertions(+), 18 deletions(-)
+
+diff --git a/Source/Core/Core/Core.cpp b/Source/Core/Core/Core.cpp
+index 32a0356..fa6863a 100644
+--- a/Source/Core/Core/Core.cpp
++++ b/Source/Core/Core/Core.cpp
+@@ -100,7 +100,7 @@ static bool s_wants_determinism;
+ static std::thread s_emu_thread;
+ static Common::HookableEvent<Core::State> s_state_changed_event;
+ 
+-static bool s_is_throttler_temp_disabled = false;
++static std::atomic<bool> s_is_throttler_temp_disabled = false;
+ static bool s_frame_step = false;
+ static std::atomic<bool> s_stop_frame_step;
+ 
+@@ -235,6 +235,9 @@ bool Init(Core::System& system, std::unique_ptr<BootParameters> boot, const Wind
+   // Drain any left over jobs
+   HostDispatchJobs(system);
+ 
++  // The hotkey toggles this, which shouldn't carry over to the next game.
++  s_is_throttler_temp_disabled = false;
++
+   INFO_LOG_FMT(BOOT, "Starting core = {} mode", system.IsWii() ? "Wii" : "GameCube");
+   INFO_LOG_FMT(BOOT, "CPU Thread separate = {}", system.IsDualCoreMode() ? "Yes" : "No");
+ 
+diff --git a/Source/Core/Core/HotkeyManager.cpp b/Source/Core/Core/HotkeyManager.cpp
+index 20ee311..6399521 100644
+--- a/Source/Core/Core/HotkeyManager.cpp
++++ b/Source/Core/Core/HotkeyManager.cpp
+@@ -558,6 +558,24 @@ void HotkeyManager::GetInput(HotkeyStatus* kb, bool ignore_focus)
+     u32 pressed = 0;
+     m_keys[group]->GetState(&pressed, bitmasks.data());
+ 
++    // This hotkey used to work only while it was held, so it may have been made a toggle with an
++    // expression. As it is now a toggle by itself, each change of the expression is one press.
++    if (HK_TOGGLE_THROTTLE >= s_groups_info[group].first &&
++        HK_TOGGLE_THROTTLE <= s_groups_info[group].last)
++    {
++      const int index = HK_TOGGLE_THROTTLE - s_groups_info[group].first;
++      const auto& reference = m_keys[group]->controls[index]->control_ref;
++      if (reference->GetExpression().find("toggle(") != std::string::npos)
++      {
++        const bool value = (pressed & bitmasks[index]) != 0;
++        // Without focus, the value is always false.
++        const bool changed = ControlReference::GetInputGate() && value != m_speed_limit_toggle;
++        if (changed)
++          m_speed_limit_toggle = value;
++        pressed = changed ? (pressed | bitmasks[index]) : (pressed & ~bitmasks[index]);
++      }
++    }
++
+     if (needs_hold)
+     {
+       const u32 combinations = GetCombinations(*m_keys[group], pressed);
+diff --git a/Source/Core/Core/HotkeyManager.h b/Source/Core/Core/HotkeyManager.h
+index db0d7fb..df334a6 100644
+--- a/Source/Core/Core/HotkeyManager.h
++++ b/Source/Core/Core/HotkeyManager.h
+@@ -282,6 +282,8 @@ private:
+   std::array<bool, 2> m_was_held{};
+   // Hotkeys that were already pressed before the button was held. Ignored until they're released.
+   std::array<u32, NUM_HOTKEY_GROUPS> m_ignored{};
++  // The last value of a "toggle(...)" expression that is set for the speed limit.
++  bool m_speed_limit_toggle = false;
+ 
+   Clock::time_point m_hold_start_time{};
+   // Set while the game doesn't receive the inputs of this device.
+diff --git a/Source/Core/DolphinQt/HotkeyScheduler.cpp b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+index cf24991..059c313 100644
+--- a/Source/Core/DolphinQt/HotkeyScheduler.cpp
++++ b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+@@ -322,6 +322,40 @@ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+   return true;
+ }
+ 
++static void HandleSpeedLimitHotkey(Core::System& system)
++{
++  if (IsHotkey(HK_TOGGLE_THROTTLE))
++  {
++    const bool disable = !Core::GetIsThrottlerTempDisabled();
++    Core::SetIsThrottlerTempDisabled(disable);
++    OSD::AddMessage(disable ? "Speed Limit: Disabled" : "Speed Limit: Enabled");
++  }
++
++  // The quick menu and the start of a game change it too, so this doesn't rely on the hotkey. Only
++  // acting on changes lets the sound be unmuted while there is no speed limit.
++  static bool s_was_disabled = false;
++  const bool is_disabled = Core::GetIsThrottlerTempDisabled();
++  if (is_disabled == s_was_disabled)
++    return;
++  s_was_disabled = is_disabled;
++
++  if (is_disabled)
++  {
++    if (!Config::Get(Config::MAIN_AUDIO_MUTED) &&
++        Config::Get(Config::MAIN_AUDIO_MUTE_ON_DISABLED_SPEED_LIMIT))
++    {
++      Config::SetCurrent(Config::MAIN_AUDIO_MUTED, true);
++      AudioCommon::UpdateSoundStream(system);
++    }
++  }
++  else if (Config::GetActiveLayerForConfig(Config::MAIN_AUDIO_MUTED) ==
++           Config::LayerType::CurrentRun)
++  {
++    Config::DeleteKey(Config::LayerType::CurrentRun, Config::MAIN_AUDIO_MUTED);
++    AudioCommon::UpdateSoundStream(system);
++  }
++}
++
+ static void ToggleGuideSetting(const Config::Info<bool>& setting)
+ {
+   Config::SetBaseOrCurrent(setting, !Config::Get(setting));
+@@ -702,21 +736,7 @@ void HotkeyScheduler::Run()
+       if (IsHotkey(HK_TOGGLE_TEXTURES))
+         Config::SetCurrent(Config::GFX_HIRES_TEXTURES, !Config::Get(Config::GFX_HIRES_TEXTURES));
+ 
+-      Core::SetIsThrottlerTempDisabled(IsHotkey(HK_TOGGLE_THROTTLE, true));
+-
+-      if (IsHotkey(HK_TOGGLE_THROTTLE, true) && !Config::Get(Config::MAIN_AUDIO_MUTED) &&
+-          Config::Get(Config::MAIN_AUDIO_MUTE_ON_DISABLED_SPEED_LIMIT))
+-      {
+-        Config::SetCurrent(Config::MAIN_AUDIO_MUTED, true);
+-        AudioCommon::UpdateSoundStream(system);
+-      }
+-      else if (!IsHotkey(HK_TOGGLE_THROTTLE, true) && Config::Get(Config::MAIN_AUDIO_MUTED) &&
+-               Config::GetActiveLayerForConfig(Config::MAIN_AUDIO_MUTED) ==
+-                   Config::LayerType::CurrentRun)
+-      {
+-        Config::DeleteKey(Config::LayerType::CurrentRun, Config::MAIN_AUDIO_MUTED);
+-        AudioCommon::UpdateSoundStream(system);
+-      }
++      HandleSpeedLimitHotkey(system);
+ 
+       auto ShowEmulationSpeed = [] {
+         const float emulation_speed = Config::Get(Config::MAIN_EMULATION_SPEED);
+@@ -730,8 +750,10 @@ void HotkeyScheduler::Run()
+         }
+       };
+ 
++      // Choosing a speed ends the time without a limit, or else it would have no effect.
+       if (IsHotkey(HK_DECREASE_EMULATION_SPEED))
+       {
++        Core::SetIsThrottlerTempDisabled(false);
+         auto speed = Config::Get(Config::MAIN_EMULATION_SPEED) - 0.1;
+         if (speed > 0)
+         {
+@@ -743,6 +765,7 @@ void HotkeyScheduler::Run()
+ 
+       if (IsHotkey(HK_INCREASE_EMULATION_SPEED))
+       {
++        Core::SetIsThrottlerTempDisabled(false);
+         auto speed = Config::Get(Config::MAIN_EMULATION_SPEED) + 0.1;
+         speed = (speed >= 0.95 && speed <= 1.05) ? 1.0 : speed;
+         Config::SetCurrent(Config::MAIN_EMULATION_SPEED, speed);
+diff --git a/Source/Core/VideoCommon/QuickMenu.cpp b/Source/Core/VideoCommon/QuickMenu.cpp
+index 13b8a46..732e05f 100644
+--- a/Source/Core/VideoCommon/QuickMenu.cpp
++++ b/Source/Core/VideoCommon/QuickMenu.cpp
+@@ -420,6 +420,12 @@ std::vector<Row> CreateGraphicsPage()
+   return rows;
+ }
+ 
++// The hotkey can turn off the limit for as long as the game runs, without changing the setting.
++float GetSpeedLimit()
++{
++  return Core::GetIsThrottlerTempDisabled() ? 0.0f : Config::Get(Config::MAIN_EMULATION_SPEED);
++}
++
+ std::vector<Row> CreateSoundPage()
+ {
+   std::vector<Row> rows;
+@@ -449,21 +455,23 @@ std::vector<Row> CreateSoundPage()
+       {.label = "Speed Limit",
+        .value =
+            [] {
+-             const float speed = Config::Get(Config::MAIN_EMULATION_SPEED);
++             const float speed = GetSpeedLimit();
+              return speed <= 0.0f ? "None" : fmt::format("{} %", std::lround(speed * 100.0f));
+            },
+        .change =
+            [](int direction) {
+              // In steps of 10 %, with no limit after the highest one
+              constexpr int MAXIMUM = 30;
+-             const float speed = Config::Get(Config::MAIN_EMULATION_SPEED);
++             const float speed = GetSpeedLimit();
+              const int current = speed <= 0.0f ? MAXIMUM + 1 : int(std::lround(speed * 10.0f));
+              const int step = std::clamp(current + direction, 1, MAXIMUM + 1);
++             Core::SetIsThrottlerTempDisabled(false);
+              Config::SetCurrent(Config::MAIN_EMULATION_SPEED, step > MAXIMUM ? 0.0f : step / 10.0f);
+              return Action::None;
+            },
+        .confirm =
+            [] {
++             Core::SetIsThrottlerTempDisabled(false);
+              Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 1.0f);
+              return Action::None;
+            }});
+-- 
+2.43.0
+
