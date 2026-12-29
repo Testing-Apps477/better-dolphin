@@ -65,7 +65,7 @@ Save states keep working when this version is updated, as long as it stays on th
 
 In the list, left and right switch between the sets of a game that has subsets, Y jumps to the next group (*Almost there*, *Locked* and *Unlocked*), A shows the full description, X opens the settings, and B goes back.
 
-Sign in under *Tools > Achievements* before you start a game. Dolphin's own window for achievements, which that menu item still opens, also has the leaderboards. During NetPlay, the hotkey opens that window, because the quick menu isn't available then.
+Sign in under *Tools > Achievements* before you start a game. Dolphin's own window for achievements, which that menu item still opens, has the same look and also lists the leaderboards. Without a game, and during NetPlay, the hotkey opens that window, because the quick menu isn't available then.
 
 *Settings* in the list, or *Tools > Achievements > Notifications*, set how achievements show up in the game:
 
@@ -75,7 +75,9 @@ Sign in under *Tools > Achievements* before you start a game. Dolphin's own wind
 - **Trackers:** at the bottom right, the badge of an achievement that is being tracked flashes with its name, then only the badge stays until the attempt ends. Achievements that count something show their progress for a moment. Only achievements that their author marked as a challenge, or that count something, tell Dolphin that they are being tracked.
 - **Sign-In and Game Messages:** a popup when a game starts, with what you have earned in it, and when the connection to RetroAchievements is lost or back.
 
-The previews show over the menu. In Dolphin's window, they need a running game.
+- **Leaderboards:** the live time or score shows at the bottom right, and a popup says when an attempt starts, fails or is submitted.
+
+To try your changes, use *Show a Sample Popup*, *Show the Set Complete Popup* and *Show Sample Trackers* in Dolphin's window. They don't need a game: without one, the samples show over Dolphin's window, with their sounds. In the list's settings, the previews show over the menu.
 
 ### Guide
 
