@@ -1,0 +1,917 @@
+From 2533dabe47a68f615bbfa778effc8ccf45d924e4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 22:38:48 +0000
+Subject: [PATCH] VideoCommon: Choose any cheat file in the quick menu, and
+ hide or remove cheats
+
+Loading cheats in the quick menu shows the folders and drives of the
+computer instead of only the files in Dolphin's Cheats folder. It starts
+in the folder that was used last.
+
+START hides a cheat in the quick menu, where Hidden Cheats at the end of
+the list shows it again. Cheats that the user has added can also be
+removed for good.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPq53mFqkKrEJzKDShC
+---
+ Source/Core/Core/ActionReplay.h         |   2 +
+ Source/Core/Core/CheatCodes.h           |  26 ++-
+ Source/Core/Core/CheatFile.cpp          | 116 ++++++++--
+ Source/Core/Core/CheatFile.h            |  19 +-
+ Source/Core/Core/Config/UISettings.cpp  |   1 +
+ Source/Core/Core/Config/UISettings.h    |   2 +
+ Source/Core/Core/GeckoCode.h            |   2 +
+ Source/Core/DolphinQt/RenderWidget.cpp  |   3 +
+ Source/Core/VideoCommon/QuickMenu.cpp   | 292 +++++++++++++++++++++---
+ Source/Core/VideoCommon/QuickMenu.h     |   1 +
+ Source/UnitTests/Core/CheatFileTest.cpp |  54 +++++
+ 11 files changed, 463 insertions(+), 55 deletions(-)
+
+diff --git a/Source/Core/Core/ActionReplay.h b/Source/Core/Core/ActionReplay.h
+index 5639e0f..3fb8544 100644
+--- a/Source/Core/Core/ActionReplay.h
++++ b/Source/Core/Core/ActionReplay.h
+@@ -43,6 +43,8 @@ struct ARCode
+   bool default_enabled = false;
+   bool user_defined = false;
+   bool favorite = false;
++  // Only left out of the quick menu. It can still be enabled.
++  bool hidden = false;
+   // Among the codes of the game, before the user changed the order
+   size_t default_position = 0;
+ };
+diff --git a/Source/Core/Core/CheatCodes.h b/Source/Core/Core/CheatCodes.h
+index a2757ef..ca16e09 100644
+--- a/Source/Core/Core/CheatCodes.h
++++ b/Source/Core/Core/CheatCodes.h
+@@ -44,8 +44,8 @@ void ReadEnabledAndDisabled(const Common::IniFile& ini, const std::string& secti
+   ReadEnabledOrDisabled(ini, section + "_Disabled", false, codes);
+ }
+ 
+-// The order of the codes and the favorites are kept apart from the codes, because codes that come
+-// with Dolphin aren't part of the user's file. Favorites always come first.
++// The order of the codes, the favorites and the hidden ones are kept apart from the codes, because
++// codes that come with Dolphin aren't part of the user's file. Favorites always come first.
+ template <typename T>
+ void ReadOrderAndFavorites(const Common::IniFile& ini, const std::string& section,
+                            std::vector<T>* codes)
+@@ -71,13 +71,17 @@ void ReadOrderAndFavorites(const Common::IniFile& ini, const std::string& sectio
+     std::ranges::stable_sort(*codes, {}, get_position);
+   }
+ 
+-  ini.GetLines(section + "_Favorites", &lines, false);
+-  for (T& code : *codes)
+-  {
+-    code.favorite = std::ranges::any_of(lines, [&code](const std::string& line) {
+-      return line.starts_with('$') && std::string_view{line}.substr(1) == code.name;
+-    });
+-  }
++  const auto read_names = [&](const std::string& suffix, bool T::* member) {
++    ini.GetLines(section + suffix, &lines, false);
++    for (T& code : *codes)
++    {
++      code.*member = std::ranges::any_of(lines, [&code](const std::string& line) {
++        return line.starts_with('$') && std::string_view{line}.substr(1) == code.name;
++      });
++    }
++  };
++  read_names("_Hidden", &T::hidden);
++  read_names("_Favorites", &T::favorite);
+   std::ranges::stable_partition(*codes, std::identity{}, &T::favorite);
+ }
+ 
+@@ -93,13 +97,17 @@ void WriteOrderAndFavorites(Common::IniFile* ini, const std::string& section,
+ 
+   std::vector<std::string> order;
+   std::vector<std::string> favorites;
++  std::vector<std::string> hidden;
+   for (const T& code : codes)
+   {
+     if (!is_default_order)
+       order.emplace_back('$' + code.name);
+     if (code.favorite)
+       favorites.emplace_back('$' + code.name);
++    if (code.hidden)
++      hidden.emplace_back('$' + code.name);
+   }
+   ini->SetLines(section + "_Order", std::move(order));
+   ini->SetLines(section + "_Favorites", std::move(favorites));
++  ini->SetLines(section + "_Hidden", std::move(hidden));
+ }
+diff --git a/Source/Core/Core/CheatFile.cpp b/Source/Core/Core/CheatFile.cpp
+index 4f879a0..ccf1dd4 100644
+--- a/Source/Core/Core/CheatFile.cpp
++++ b/Source/Core/Core/CheatFile.cpp
+@@ -3,14 +3,24 @@
+ 
+ #include "Core/CheatFile.h"
+ 
++#ifdef _WIN32
++#include <windows.h>
++
++#include <shlobj.h>
++#include <wil/resource.h>
++#endif
++
+ #include <algorithm>
+ #include <array>
+ #include <cctype>
+ #include <chrono>
++#include <cstdlib>
+ #include <ctime>
++#include <filesystem>
+ #include <map>
+ #include <optional>
+ #include <string_view>
++#include <system_error>
+ #include <utility>
+ #include <variant>
+ 
+@@ -18,7 +28,6 @@
+ #include <fmt/format.h>
+ 
+ #include "Common/CommonPaths.h"
+-#include "Common/FileSearch.h"
+ #include "Common/FileUtil.h"
+ #include "Common/IniFile.h"
+ #include "Common/StringUtil.h"
+@@ -364,7 +373,7 @@ size_t MergeCodes(std::vector<T>* codes, std::vector<T> new_codes, ImportMode mo
+       code.name = fmt::format("{} ({})", name, i);
+     }
+ 
+-    code.enabled = code.favorite = code.default_enabled = false;
++    code.enabled = code.favorite = code.hidden = code.default_enabled = false;
+     code.user_defined = true;
+     codes->push_back(std::move(code));
+     ++added;
+@@ -413,28 +422,101 @@ std::string GetDirectory()
+   return directory;
+ }
+ 
+-std::vector<std::string> GetFiles(const std::string& game_id)
++std::vector<FolderEntry> GetPlaces()
++{
++  std::vector<FolderEntry> places;
++  const auto add = [&places](std::string name, std::filesystem::path path) {
++    // Without a separator at the end, so that it can be compared
++    if (!path.has_filename() && path.has_relative_path())
++      path = path.parent_path();
++    std::error_code error;
++    if (std::filesystem::is_directory(path, error))
++      places.push_back({std::move(name), PathToString(path), true});
++  };
++
++#ifdef _WIN32
++  const auto add_known_folder = [&add](const char* name, const KNOWNFOLDERID& id) {
++    wil::unique_cotaskmem_string path;
++    if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, path.put())))
++      add(name, path.get());
++  };
++  add_known_folder("Downloads", FOLDERID_Downloads);
++  add_known_folder("Desktop", FOLDERID_Desktop);
++  add_known_folder("Documents", FOLDERID_Documents);
++#else
++  if (const char* const home = std::getenv("HOME"))
++  {
++    for (const char* const name : {"Downloads", "Desktop", "Documents"})
++      add(name, StringToPath(home) / name);
++    add("Home", StringToPath(home));
++  }
++#endif
++  add("Cheats Folder of Dolphin", StringToPath(GetDirectory()));
++
++#ifdef _WIN32
++  // The drives aren't opened here, because one that isn't ready can take long to respond.
++  const DWORD drives = GetLogicalDrives();
++  for (int i = 0; i < 26; ++i)
++  {
++    if ((drives & (1u << i)) != 0)
++    {
++      const std::string path = fmt::format("{}:\\", static_cast<char>('A' + i));
++      places.push_back({fmt::format("Drive {}", path.substr(0, 2)), path, true});
++    }
++  }
++#else
++  add("/", "/");
++#endif
++  return places;
++}
++
++std::optional<std::vector<FolderEntry>> ListFolder(const std::string& path)
+ {
+   static constexpr std::array<std::string_view, 4> EXTENSIONS{".ini", ".txt", ".cht", ".gct"};
+-  const std::string directory = GetDirectory();
+ 
+-  std::vector<std::string> files = Common::DoFileSearch(directory, EXTENSIONS, true);
+-  for (std::string& file : files)
++  std::vector<FolderEntry> entries;
++  std::error_code error;
++  std::filesystem::directory_iterator it(StringToPath(path), error);
++  if (error)
++    return std::nullopt;
++
++  for (; !error && it != std::filesystem::directory_iterator(); it.increment(error))
+   {
+-    // The search may use other separators.
+-    std::ranges::replace(file, '\\', '/');
+-    if (file.size() > directory.size())
+-      file.erase(0, directory.size());
++    const std::string name = PathToString(it->path().filename());
++    if (name.starts_with('.'))
++      continue;
++#ifdef _WIN32
++    const DWORD attributes = GetFileAttributesW(it->path().c_str());
++    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_HIDDEN) != 0)
++      continue;
++#endif
++
++    std::error_code type_error;
++    const bool is_folder = it->is_directory(type_error);
++    const std::string extension = PathToString(it->path().extension());
++    if (is_folder || std::ranges::any_of(EXTENSIONS, [&](std::string_view other) {
++          return Common::CaseInsensitiveEquals(extension, other);
++        }))
++    {
++      entries.push_back({name, PathToString(it->path()), is_folder});
++    }
+   }
+ 
+-  constexpr std::string_view BACKUPS = BACKUP_DIR "/";
+-  std::erase_if(files, [&](const std::string& file) {
+-    return file.starts_with(BACKUPS) && !file.starts_with(fmt::format("{}{} ", BACKUPS, game_id));
+-  });
+-  std::ranges::sort(files, {}, [&](const std::string& file) {
+-    return std::pair{file.starts_with(BACKUPS), std::string_view{file}};
++  std::ranges::sort(entries, [](const FolderEntry& a, const FolderEntry& b) {
++    if (a.is_folder != b.is_folder)
++      return a.is_folder;
++    return Common::CaseInsensitiveLess{}(a.name, b.name);
+   });
+-  return files;
++  return entries;
++}
++
++std::string GetParentFolder(const std::string& path)
++{
++  if (std::ranges::any_of(GetPlaces(), [&](const auto& place) { return place.path == path; }))
++    return {};
++  const std::filesystem::path folder = StringToPath(path);
++  const std::filesystem::path parent = folder.parent_path();
++  return parent == folder ? std::string{} : PathToString(parent);
+ }
+ 
+ Cheats LoadForGame(const std::string& game_id, u16 revision)
+diff --git a/Source/Core/Core/CheatFile.h b/Source/Core/Core/CheatFile.h
+index 96b083e..c54efad 100644
+--- a/Source/Core/Core/CheatFile.h
++++ b/Source/Core/Core/CheatFile.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <cstddef>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -47,10 +48,22 @@ struct ImportResult
+   size_t added = 0;
+ };
+ 
+-// Where the quick menu looks for files. It is created if needed.
++// A folder for cheat files in the user folder. It is created if needed.
+ std::string GetDirectory();
+-// Relative to the directory. Backups are only included if they belong to the game.
+-std::vector<std::string> GetFiles(const std::string& game_id);
++
++struct FolderEntry
++{
++  std::string name;
++  std::string path;
++  bool is_folder = false;
++};
++
++// Folders to start looking for files in, such as the downloads and the drives
++std::vector<FolderEntry> GetPlaces();
++// The folders and the files with a supported extension. Fails if the folder can't be opened.
++std::optional<std::vector<FolderEntry>> ListFolder(const std::string& path);
++// Empty if the folder is one of the places, or doesn't have a parent.
++std::string GetParentFolder(const std::string& path);
+ 
+ Cheats LoadForGame(const std::string& game_id, u16 revision);
+ bool SaveForGame(const std::string& game_id, const Cheats& cheats);
+diff --git a/Source/Core/Core/Config/UISettings.cpp b/Source/Core/Core/Config/UISettings.cpp
+index a8a87ca..c874708 100644
+--- a/Source/Core/Core/Config/UISettings.cpp
++++ b/Source/Core/Core/Config/UISettings.cpp
+@@ -18,6 +18,7 @@ const Info<bool> MAIN_QUICK_MENU_HOTKEY_ADDED{{System::Main, "General", "QuickMe
+                                               false};
+ const Info<bool> MAIN_RECURSIVE_ISO_PATHS{{System::Main, "General", "RecursiveISOPaths"}, false};
+ const Info<std::string> MAIN_CURRENT_STATE_PATH{{System::Main, "General", "CurrentStatePath"}, ""};
++const Info<std::string> MAIN_CHEAT_FILE_FOLDER{{System::Main, "General", "CheatFileFolder"}, ""};
+ 
+ // Main.Guide
+ 
+diff --git a/Source/Core/Core/Config/UISettings.h b/Source/Core/Core/Config/UISettings.h
+index 0d0ce71..9211fd0 100644
+--- a/Source/Core/Core/Config/UISettings.h
++++ b/Source/Core/Core/Config/UISettings.h
+@@ -21,6 +21,8 @@ extern const Info<bool> MAIN_FOCUSED_HOTKEYS;
+ extern const Info<bool> MAIN_QUICK_MENU_HOTKEY_ADDED;
+ extern const Info<bool> MAIN_RECURSIVE_ISO_PATHS;
+ extern const Info<std::string> MAIN_CURRENT_STATE_PATH;
++// The folder that a cheat file was last chosen from in the quick menu
++extern const Info<std::string> MAIN_CHEAT_FILE_FOLDER;
+ 
+ // Main.Guide
+ 
+diff --git a/Source/Core/Core/GeckoCode.h b/Source/Core/Core/GeckoCode.h
+index db26b7e..2f5e09a 100644
+--- a/Source/Core/Core/GeckoCode.h
++++ b/Source/Core/Core/GeckoCode.h
+@@ -38,6 +38,8 @@ public:
+   bool default_enabled = false;
+   bool user_defined = false;
+   bool favorite = false;
++  // Only left out of the quick menu. It can still be enabled.
++  bool hidden = false;
+   // Among the codes of the game, before the user changed the order
+   size_t default_position = 0;
+ };
+diff --git a/Source/Core/DolphinQt/RenderWidget.cpp b/Source/Core/DolphinQt/RenderWidget.cpp
+index 5a0b99d..7bc02d9 100644
+--- a/Source/Core/DolphinQt/RenderWidget.cpp
++++ b/Source/Core/DolphinQt/RenderWidget.cpp
+@@ -626,6 +626,9 @@ void RenderWidget::PassEventToQuickMenu(const QEvent* event)
+   case Qt::Key_Y:
+     QuickMenu::SetKeyHeld(QuickMenu::BUTTON_MOVE, is_down);
+     break;
++  case Qt::Key_H:
++    QuickMenu::SetKeyHeld(QuickMenu::BUTTON_HIDE, is_down);
++    break;
+   default:
+     break;
+   }
+diff --git a/Source/Core/VideoCommon/QuickMenu.cpp b/Source/Core/VideoCommon/QuickMenu.cpp
+index b484aba..6fc52f8 100644
+--- a/Source/Core/VideoCommon/QuickMenu.cpp
++++ b/Source/Core/VideoCommon/QuickMenu.cpp
+@@ -9,6 +9,7 @@
+ #include <cfloat>
+ #include <chrono>
+ #include <cmath>
++#include <filesystem>
+ #include <functional>
+ #include <map>
+ #include <memory>
+@@ -16,6 +17,7 @@
+ #include <numbers>
+ #include <optional>
+ #include <string>
++#include <string_view>
+ #include <type_traits>
+ #include <utility>
+ #include <vector>
+@@ -91,6 +93,8 @@ enum class Page
+   Cheats,
+   CheatFiles,
+   CheatFileMode,
++  HiddenCheats,
++  RemoveCheat,
+   Guide,
+ #ifdef USE_RETRO_ACHIEVEMENTS
+   Achievements,
+@@ -105,6 +109,8 @@ enum class Page
+ // Longer pages scroll.
+ constexpr size_t MAX_VISIBLE_ROWS = 14;
+ 
++constexpr const char* LOAD_CHEAT_FILE = "Load Cheat File";
++
+ struct Row
+ {
+   std::string label;
+@@ -210,7 +216,14 @@ bool s_cheats_changed = false;
+ bool s_cheats_need_refresh = false;
+ bool s_is_moving = false;
+ bool s_move_changed = false;
+-std::string s_cheat_file;
++// The one that the page for removing a cheat is about
++CheatRow s_cheat_to_remove;
++size_t s_cheat_to_remove_row = 0;
++std::string s_cheat_to_remove_name;
++// The folder shown by the page for choosing a cheat file. Empty for the list of places.
++std::string s_cheat_folder;
++CheatFile::FolderEntry s_cheat_file;
++size_t s_cheat_file_count = 0;
+ // Shown in place of the hint until the next press
+ std::string s_notice;
+ #ifdef USE_RETRO_ACHIEVEMENTS
+@@ -956,7 +969,7 @@ void ApplyCheats()
+   Gecko::SetActiveCodes(s_cheats.gecko_codes, game_id, revision);
+ }
+ 
+-std::vector<CheatRow> GetCheatRows()
++std::vector<CheatRow> GetCheatRows(bool hidden)
+ {
+   std::vector<CheatRow> rows;
+   for (const bool favorite : {true, false})
+@@ -966,7 +979,7 @@ std::vector<CheatRow> GetCheatRows()
+       VisitCheats(is_gecko, [&](const auto& codes) {
+         for (size_t i = 0; i < codes.size(); ++i)
+         {
+-          if (codes[i].favorite == favorite)
++          if (codes[i].favorite == favorite && codes[i].hidden == hidden)
+             rows.push_back({is_gecko, i, favorite});
+         }
+       });
+@@ -983,7 +996,8 @@ std::vector<Row> CreateCheatsPage()
+   if (AchievementManager::GetInstance().IsHardcoreModeActive())
+     return {{.label = "Not available in hardcore mode"}};
+ 
+-  s_cheat_rows = GetCheatRows();
++  s_cheat_rows = GetCheatRows(false);
++  const size_t hidden_count = GetCheatRows(true).size();
+ 
+   std::vector<Row> rows;
+   for (const auto& [is_gecko, index, favorite] : s_cheat_rows)
+@@ -1008,8 +1022,118 @@ std::vector<Row> CreateCheatsPage()
+          .favorite = favorite});
+   }
+   if (rows.empty())
+-    rows.push_back({.label = "This game has no cheats yet"});
+-  rows.push_back(PageRow("Load Cheat File", Page::CheatFiles));
++  {
++    rows.push_back({.label = hidden_count != 0 ? "All cheats of this game are hidden" :
++                                                 "This game has no cheats yet"});
++  }
++  rows.push_back({.label = LOAD_CHEAT_FILE,
++                  .value = [] { return std::string(">"); },
++                  .confirm =
++                      [] {
++                        s_cheat_folder = Config::Get(Config::MAIN_CHEAT_FILE_FOLDER);
++                        if (!File::IsDirectory(s_cheat_folder))
++                          s_cheat_folder.clear();
++                        ShowPage(Page::CheatFiles);
++                        return Action::None;
++                      }});
++  if (hidden_count != 0)
++    rows.push_back(PageRow(fmt::format("Hidden Cheats ({})", hidden_count), Page::HiddenCheats));
++  return rows;
++}
++
++// The next cheat takes the place of one that has left the list.
++void SelectCheatNear(size_t row)
++{
++  s_selected = std::min(row, s_cheat_rows.empty() ? 0 : s_cheat_rows.size() - 1);
++}
++
++void HideCheat(const CheatRow& cheat, size_t row)
++{
++  const bool is_enabled = VisitCheats(cheat.is_gecko, [&](auto& codes) {
++    codes[cheat.index].hidden = true;
++    return codes[cheat.index].enabled;
++  });
++  SaveCheats();
++  s_notice = is_enabled ? "Hidden, but still on. Find it under Hidden Cheats at the end." :
++                          "Hidden. Find it under Hidden Cheats at the end.";
++  ShowPage(Page::Cheats);
++  SelectCheatNear(row);
++}
++
++void RemoveCheat(const CheatRow& cheat, size_t row)
++{
++  const bool keeps_running =
++      cheat.is_gecko && Gecko::IsHookInstalled(s_cheats.gecko_codes[cheat.index]);
++  VisitCheats(cheat.is_gecko, [&](auto& codes) { codes.erase(codes.begin() + cheat.index); });
++  SaveCheats();
++  s_notice = keeps_running ? "Removed. It keeps running until you close the game." : "Removed.";
++  ShowPage(Page::Cheats);
++  SelectCheatNear(row);
++}
++
++// Cheats that come with Dolphin can't be removed, so there is nothing to choose.
++void HideOrRemoveCheat()
++{
++  if (s_selected >= s_cheat_rows.size())
++    return;
++
++  const size_t row = s_selected;
++  const CheatRow cheat = s_cheat_rows[row];
++  const bool is_user_defined = VisitCheats(cheat.is_gecko, [&](const auto& codes) {
++    s_cheat_to_remove_name = codes[cheat.index].name;
++    return codes[cheat.index].user_defined;
++  });
++  if (!is_user_defined)
++  {
++    HideCheat(cheat, row);
++    return;
++  }
++  s_cheat_to_remove = cheat;
++  s_cheat_to_remove_row = row;
++  ShowPage(Page::RemoveCheat);
++}
++
++std::vector<Row> CreateRemoveCheatPage()
++{
++  std::vector<Row> rows;
++  rows.push_back({.label = "Hide in the Quick Menu", .confirm = [] {
++                    HideCheat(s_cheat_to_remove, s_cheat_to_remove_row);
++                    return Action::None;
++                  }});
++  rows.push_back({.label = "Remove for Good",
++                  .confirm =
++                      [] {
++                        RemoveCheat(s_cheat_to_remove, s_cheat_to_remove_row);
++                        return Action::None;
++                      },
++                  .ask_first = true});
++  return rows;
++}
++
++std::vector<Row> CreateHiddenCheatsPage()
++{
++  std::vector<Row> rows;
++  for (const auto& [is_gecko, index, favorite] : GetCheatRows(true))
++  {
++    rows.push_back(
++        {.label = VisitCheats(is_gecko, [&](const auto& codes) { return codes[index].name; }),
++         .value =
++             [is_gecko, index] {
++               return OnOff(
++                   VisitCheats(is_gecko, [&](const auto& codes) { return codes[index].enabled; }));
++             },
++         .confirm =
++             [is_gecko, index] {
++               VisitCheats(is_gecko, [&](auto& codes) { codes[index].hidden = false; });
++               SaveCheats();
++               s_rows = CreateHiddenCheatsPage();
++               s_selected = std::min(s_selected, s_rows.size() - 1);
++               return Action::None;
++             },
++         .favorite = favorite});
++  }
++  if (rows.empty())
++    rows.push_back({.label = "No cheats are hidden"});
+   return rows;
+ }
+ 
+@@ -1072,22 +1196,78 @@ void StopMovingCheat()
+     SaveCheats();
+ }
+ 
++void SelectRow(std::string_view label)
++{
++  const auto it = std::ranges::find(s_rows, label, &Row::label);
++  if (it != s_rows.end())
++    s_selected = it - s_rows.begin();
++}
++
++void ShowCheatFolder(std::string path)
++{
++  s_cheat_folder = std::move(path);
++  ShowPage(Page::CheatFiles);
++}
++
++// Selects the folder that was left.
++void ShowParentCheatFolder()
++{
++  const std::string previous = s_cheat_folder;
++  const std::string parent = CheatFile::GetParentFolder(previous);
++  ShowCheatFolder(parent);
++  if (parent.empty())
++  {
++    for (const auto& place : CheatFile::GetPlaces())
++    {
++      if (place.path == previous)
++        SelectRow(place.name);
++    }
++  }
++  else
++  {
++    SelectRow(PathToString(StringToPath(previous).filename()));
++  }
++}
++
++void ChooseCheatFile(const CheatFile::FolderEntry& file)
++{
++  const size_t count = CheatFile::Load(file.path, CheatFile::CodeType::Gecko).GetCount();
++  if (count == 0)
++  {
++    s_notice = "This file has no cheats that can be used.";
++    return;
++  }
++  s_cheat_file = file;
++  s_cheat_file_count = count;
++  Config::SetBaseOrCurrent(Config::MAIN_CHEAT_FILE_FOLDER, s_cheat_folder);
++  ShowPage(Page::CheatFileMode);
++}
++
++// Lets the player go through the folders of the computer. A window for choosing a file couldn't be
++// used with a controller, or over a game in exclusive fullscreen.
+ std::vector<Row> CreateCheatFilesPage()
+ {
++  const auto entries =
++      s_cheat_folder.empty() ? CheatFile::GetPlaces() : CheatFile::ListFolder(s_cheat_folder);
++  if (!entries)
++    return {{.label = "This folder can't be opened"}};
++
+   std::vector<Row> rows;
+-  for (const std::string& file : CheatFile::GetFiles(SConfig::GetInstance().GetGameID()))
++  for (const CheatFile::FolderEntry& entry : *entries)
+   {
+-    rows.push_back({.label = file,
+-                    .value = [] { return std::string(">"); },
++    rows.push_back({.label = entry.name,
++                    .value = [is_folder = entry.is_folder] { return is_folder ? ">" : ""; },
+                     .confirm =
+-                        [file] {
+-                          s_cheat_file = file;
+-                          ShowPage(Page::CheatFileMode);
++                        [entry] {
++                          if (entry.is_folder)
++                            ShowCheatFolder(entry.path);
++                          else
++                            ChooseCheatFile(entry);
+                           return Action::None;
+                         }});
+   }
+   if (rows.empty())
+-    rows.push_back({.label = "No files in the Cheats folder of Dolphin's user folder"});
++    rows.push_back({.label = "No folders or cheat files here"});
+   return rows;
+ }
+ 
+@@ -1098,8 +1278,8 @@ Row ImportRow(std::string label, CheatFile::ImportMode mode)
+               [mode] {
+                 const auto& config = SConfig::GetInstance();
+                 const auto result =
+-                    CheatFile::Import(CheatFile::GetDirectory() + s_cheat_file, config.GetGameID(),
+-                                      config.GetRevision(), mode, CheatFile::CodeType::Gecko);
++                    CheatFile::Import(s_cheat_file.path, config.GetGameID(), config.GetRevision(),
++                                      mode, CheatFile::CodeType::Gecko);
+                 if (result.success)
+                 {
+                   s_cheats_changed = true;
+@@ -1150,6 +1330,14 @@ void ShowPage(Page page)
+                                       SConfig::GetInstance().GetRevision());
+     s_rows = CreateCheatsPage();
+     break;
++  case Page::HiddenCheats:
++    s_cheats = CheatFile::LoadForGame(SConfig::GetInstance().GetGameID(),
++                                      SConfig::GetInstance().GetRevision());
++    s_rows = CreateHiddenCheatsPage();
++    break;
++  case Page::RemoveCheat:
++    s_rows = CreateRemoveCheatPage();
++    break;
+   case Page::CheatFiles:
+     s_rows = CreateCheatFilesPage();
+     break;
+@@ -1223,9 +1411,9 @@ void UpdateView()
+     if (s_is_moving)
+       view.hint = "Up and Down: Move    Y: Done";
+     else if (Core::System::GetInstance().IsWii())
+-      view.hint = "A: On or Off   X or -: Favorite   Y or +: Move   Some need a restart to change.";
++      view.hint = "A: On/Off  -: Favorite  +: Move  HOME: Hide/Remove  Some need a restart.";
+     else
+-      view.hint = "A: On or Off   X: Favorite   Y: Move   B: Back   Some need a restart to change.";
++      view.hint = "A: On/Off  X: Favorite  Y: Move  Start: Hide/Remove  Some need a restart.";
+     view.is_wide = true;
+     break;
+   case Page::Guide:
+@@ -1234,13 +1422,32 @@ void UpdateView()
+     view.is_wide = true;
+     break;
+   case Page::CheatFiles:
+-    view.title = "Load Cheat File";
+-    view.hint = "A: Select    B: Back";
++    if (s_cheat_folder.empty())
++    {
++      view.title = LOAD_CHEAT_FILE;
++      view.hint = "A: Open    B: Back";
++    }
++    else
++    {
++      const std::filesystem::path folder = StringToPath(s_cheat_folder);
++      view.title = folder.has_filename() ? PathToString(folder.filename()) : s_cheat_folder;
++      view.hint = "A: Open    B: Back    Shows .ini, .txt, .cht and .gct files.";
++    }
+     view.is_wide = true;
+     break;
+   case Page::CheatFileMode:
+-    view.title = s_cheat_file;
+-    view.hint = "Replacing keeps a copy of your cheats in this list of files.    B: Back";
++    view.title = fmt::format("{} ({} cheats)", s_cheat_file.name, s_cheat_file_count);
++    view.hint = "Replacing keeps a copy in Dolphin's Cheats folder, in Backup.    B: Back";
++    view.is_wide = true;
++    break;
++  case Page::RemoveCheat:
++    view.title = s_cheat_to_remove_name;
++    view.hint = "A: Select    B: Back    Hidden cheats can be shown again.";
++    view.is_wide = true;
++    break;
++  case Page::HiddenCheats:
++    view.title = "Hidden Cheats";
++    view.hint = "A: Show in the list again    B: Back";
+     view.is_wide = true;
+     break;
+ #ifdef USE_RETRO_ACHIEVEMENTS
+@@ -1322,6 +1529,8 @@ Page GetParentPage(Page page)
+   switch (page)
+   {
+   case Page::CheatFiles:
++  case Page::HiddenCheats:
++  case Page::RemoveCheat:
+     return Page::Cheats;
+   case Page::CheatFileMode:
+     return Page::CheatFiles;
+@@ -1343,10 +1552,24 @@ Page GetParentPage(Page page)
+ 
+ void ShowParentPage()
+ {
+-#ifdef USE_RETRO_ACHIEVEMENTS
+-  // Return to the achievement that was selected.
+   const Page page = s_page;
++  if (page == Page::CheatFiles && !s_cheat_folder.empty())
++  {
++    ShowParentCheatFolder();
++    return;
++  }
++
+   ShowPage(GetParentPage(page));
++  if (page == Page::CheatFiles)
++    SelectRow(LOAD_CHEAT_FILE);
++  else if (page == Page::CheatFileMode)
++    SelectRow(s_cheat_file.name);
++  else if (page == Page::HiddenCheats)
++    s_selected = s_rows.size() - 1;
++  else if (page == Page::RemoveCheat)
++    s_selected = s_cheat_to_remove_row;
++#ifdef USE_RETRO_ACHIEVEMENTS
++  // Return to the achievement that was selected.
+   if (page == Page::AchievementSettings)
+     s_selected = std::min(s_achievements.selected, s_rows.size() - 1);
+   else if (page == Page::SetCompletePopup)
+@@ -1355,8 +1578,6 @@ void ShowParentPage()
+     s_selected = 2;
+   else if (page == Page::SoundFiles)
+     s_selected = std::ranges::find(s_rows, "Sound", &Row::label) - s_rows.begin();
+-#else
+-  ShowPage(GetParentPage(s_page));
+ #endif  // USE_RETRO_ACHIEVEMENTS
+ }
+ 
+@@ -1393,7 +1614,7 @@ Action Press(u32 button)
+       return Action::None;
+     }
+ #endif  // USE_RETRO_ACHIEVEMENTS
+-    if (s_page == Page::Cheats || s_page == Page::CheatFiles)
++    if (s_page == Page::Cheats || s_page == Page::CheatFiles || s_page == Page::HiddenCheats)
+     {
+       // The list can be long.
+       s_selected = button == BUTTON_LEFT ?
+@@ -1437,6 +1658,10 @@ Action Press(u32 button)
+ #endif  // USE_RETRO_ACHIEVEMENTS
+     s_is_moving = s_page == Page::Cheats && s_selected < s_cheat_rows.size();
+     return Action::None;
++  case BUTTON_HIDE:
++    if (s_page == Page::Cheats)
++      HideOrRemoveCheat();
++    return Action::None;
+   default:
+     return Action::None;
+   }
+@@ -1503,6 +1728,13 @@ void RestorePosition(const Position& position)
+   s_sound_type = position.sound_type;
+   s_achievements = RestoreAchievements(position.achievements, s_achievements.list);
+ #endif  // USE_RETRO_ACHIEVEMENTS
++  if (position.page == Page::RemoveCheat)
++  {
++    // The list may have changed, so the cheat has to be chosen again.
++    ShowPage(Page::Cheats);
++    SelectRow(s_cheat_to_remove_name);
++    return;
++  }
+   if (position.page != Page::Main)
+     ShowPage(position.page);
+ 
+@@ -1613,6 +1845,8 @@ u32 GetHeldAdapterButtons(int port)
+     held |= BUTTON_FAVORITE;
+   if ((status.button & PAD_BUTTON_Y) != 0)
+     held |= BUTTON_MOVE;
++  if ((status.button & PAD_BUTTON_START) != 0)
++    held |= BUTTON_HIDE;
+   return held;
+ }
+ }  // namespace
+@@ -1637,6 +1871,8 @@ u32 GetHeldButtons(Core::System& system)
+       held |= GetHeldConfirmAndBack(Pad::GetGroup(i, PadGroup::Buttons));
+       // X and Y
+       held |= GetHeldCheatButtons(Pad::GetGroup(i, PadGroup::Buttons), 2);
++      // START
++      held |= IsHeld(Pad::GetGroup(i, PadGroup::Buttons), 5) ? BUTTON_HIDE : 0;
+     }
+   }
+ 
+@@ -1657,12 +1893,16 @@ u32 GetHeldButtons(Core::System& system)
+       held |= (IsHeld(buttons, 2) ? BUTTON_BACK : 0) | (IsHeld(buttons, 3) ? BUTTON_CONFIRM : 0);
+       // - and +
+       held |= GetHeldCheatButtons(buttons, 4);
++      // HOME
++      held |= IsHeld(buttons, 6) ? BUTTON_HIDE : 0;
+       held |= GetHeldDirections(Wiimote::GetNunchukGroup(i, NunchukGroup::Stick));
+       held |= GetHeldDirections(Wiimote::GetClassicGroup(i, ClassicGroup::DPad));
+       held |= GetHeldDirections(Wiimote::GetClassicGroup(i, ClassicGroup::LeftStick));
+       held |= GetHeldConfirmAndBack(Wiimote::GetClassicGroup(i, ClassicGroup::Buttons));
+       // X and Y
+       held |= GetHeldCheatButtons(Wiimote::GetClassicGroup(i, ClassicGroup::Buttons), 2);
++      // HOME
++      held |= IsHeld(Wiimote::GetClassicGroup(i, ClassicGroup::Buttons), 8) ? BUTTON_HIDE : 0;
+     }
+   }
+ 
+diff --git a/Source/Core/VideoCommon/QuickMenu.h b/Source/Core/VideoCommon/QuickMenu.h
+index 1804c0c..6f7e008 100644
+--- a/Source/Core/VideoCommon/QuickMenu.h
++++ b/Source/Core/VideoCommon/QuickMenu.h
+@@ -26,6 +26,7 @@ enum Button : u32
+   BUTTON_BACK = 1 << 5,
+   BUTTON_FAVORITE = 1 << 6,
+   BUTTON_MOVE = 1 << 7,
++  BUTTON_HIDE = 1 << 8,
+ };
+ 
+ // What the hotkey thread has to do after an update. Changes to settings are made by the menu.
+diff --git a/Source/UnitTests/Core/CheatFileTest.cpp b/Source/UnitTests/Core/CheatFileTest.cpp
+index e9df373..c8dec4f 100644
+--- a/Source/UnitTests/Core/CheatFileTest.cpp
++++ b/Source/UnitTests/Core/CheatFileTest.cpp
+@@ -8,7 +8,9 @@
+ 
+ #include <gtest/gtest.h>
+ 
++#include "Common/FileUtil.h"
+ #include "Common/IniFile.h"
++#include "Common/StringUtil.h"
+ 
+ #include "Core/CheatFile.h"
+ #include "Core/GeckoCodeConfig.h"
+@@ -139,3 +141,55 @@ TEST(CheatFile, OrderAndFavorites)
+   codes = Gecko::LoadCodes(default_ini, local_ini);
+   EXPECT_EQ(GetNames(codes), (std::vector<std::string>{"A", "B", "C", "D"}));
+ }
++
++TEST(CheatFile, Hidden)
++{
++  Common::IniFile default_ini;
++  default_ini.SetLines("Gecko", {"$A", "04000000 00000001", "$B", "04000000 00000002"});
++  default_ini.SetLines("Gecko_Enabled", {"$B"});
++  Common::IniFile local_ini;
++
++  auto codes = Gecko::LoadCodes(default_ini, local_ini);
++  codes[1].hidden = true;
++  Gecko::SaveCodes(local_ini, codes);
++  codes = Gecko::LoadCodes(default_ini, local_ini);
++  EXPECT_FALSE(codes[0].hidden);
++  EXPECT_TRUE(codes[1].hidden);
++  EXPECT_TRUE(codes[1].enabled);
++
++  // Codes from a file start visible, and the ones that come with Dolphin stay hidden.
++  Cheats cheats{.gecko_codes = codes};
++  const Cheats file = CheatFile::Parse("New\n04000000 00000003\n", CodeType::Gecko);
++  EXPECT_EQ(CheatFile::Merge(&cheats, file, ImportMode::Replace), 1u);
++  EXPECT_EQ(GetNames(cheats.gecko_codes), (std::vector<std::string>{"New", "A", "B"}));
++  EXPECT_FALSE(cheats.gecko_codes[0].hidden);
++  EXPECT_TRUE(cheats.gecko_codes[2].hidden);
++
++  codes[1].hidden = false;
++  Gecko::SaveCodes(local_ini, codes);
++  std::vector<std::string> lines;
++  local_ini.GetLines("Gecko_Hidden", &lines);
++  EXPECT_TRUE(lines.empty());
++}
++
++TEST(CheatFile, ListFolder)
++{
++  const std::string path = File::CreateTempDir();
++  File::CreateDir(path + "/Z\xc3\xa9lda");
++  for (const char* name : {"/b.TXT", "/A.ini", "/c.png", "/.hidden.txt"})
++    File::WriteStringToFile(path + name, "x");
++
++  const auto entries = CheatFile::ListFolder(path);
++  ASSERT_TRUE(entries);
++  ASSERT_EQ(entries->size(), 3u);
++  EXPECT_EQ((*entries)[0].name, "Z\xc3\xa9lda");
++  EXPECT_TRUE((*entries)[0].is_folder);
++  EXPECT_EQ((*entries)[1].name, "A.ini");
++  EXPECT_EQ((*entries)[2].name, "b.TXT");
++  EXPECT_FALSE((*entries)[2].is_folder);
++
++  // Going down and up again leads to the same folder.
++  EXPECT_EQ(StringToPath(CheatFile::GetParentFolder((*entries)[0].path)), StringToPath(path));
++  EXPECT_FALSE(CheatFile::ListFolder(path + "/missing"));
++  File::DeleteDirRecursively(path);
++}
+-- 
+2.43.0
+
