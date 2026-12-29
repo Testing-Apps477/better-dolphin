@@ -1,0 +1,384 @@
+From 2145a815c0c7036530152ca33e97d65f1d829309 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 03:55:11 +0000
+Subject: [PATCH] Core: Reopen the quick menu where it was and select the
+ latest state
+
+The quick menu opens on the page and row where it was closed, until the
+game is closed or another game starts.
+
+When a game starts, the slot with its most recent state is selected, or
+the first slot if it has none. Before, the slot stayed the same for all
+games.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPq53mFqkKrEJzKDShC
+---
+ Source/Core/Core/ConfigManager.cpp       |   7 ++
+ Source/Core/Core/State.cpp               |  10 ++
+ Source/Core/Core/State.h                 |   4 +
+ Source/Core/VideoCommon/OnScreenUI.cpp   |   2 +-
+ Source/Core/VideoCommon/QuickMenu.cpp    | 131 +++++++++++++++++++++--
+ Source/Core/VideoCommon/QuickMenu.h      |   4 +-
+ Source/UnitTests/Core/StateSlotsTest.cpp |  36 +++++++
+ 7 files changed, 186 insertions(+), 8 deletions(-)
+
+diff --git a/Source/Core/Core/ConfigManager.cpp b/Source/Core/Core/ConfigManager.cpp
+index 32f74a0..c619c9f 100644
+--- a/Source/Core/Core/ConfigManager.cpp
++++ b/Source/Core/Core/ConfigManager.cpp
+@@ -47,6 +47,7 @@
+ #include "Core/IOS/ES/Formats.h"
+ #include "Core/PatchEngine.h"
+ #include "Core/PowerPC/PPCSymbolDB.h"
++#include "Core/State.h"
+ #include "Core/System.h"
+ #include "Core/TitleDatabase.h"
+ #include "Core/WC24PatchEngine.h"
+@@ -239,6 +240,7 @@ void SConfig::SetRunningGameMetadata(const std::string& game_id, const std::stri
+   const bool was_changed = m_game_id != game_id || m_gametdb_id != gametdb_id ||
+                            m_title_id != title_id || m_revision != revision ||
+                            m_simulated_memory_size != simulated_memory_size;
++  const bool was_game_changed = m_game_id != game_id;
+   m_game_id = game_id;
+   m_gametdb_id = gametdb_id;
+   m_title_id = title_id;
+@@ -281,7 +283,12 @@ void SConfig::SetRunningGameMetadata(const std::string& game_id, const std::stri
+ 
+   const bool is_running_or_starting = Core::IsRunningOrStarting(system);
+   if (is_running_or_starting)
++  {
+     Core::UpdateTitle(system);
++    // A game that was launched by another one, such as the Wii Menu
++    if (was_game_changed)
++      State::SelectLatestSlot();
++  }
+ 
+   Config::AddLayer(ConfigLoaders::GenerateGlobalGameConfigLoader(game_id, revision));
+   Config::AddLayer(ConfigLoaders::GenerateLocalGameConfigLoader(game_id, revision));
+diff --git a/Source/Core/Core/State.cpp b/Source/Core/Core/State.cpp
+index 3771b3f..cf27833 100644
+--- a/Source/Core/Core/State.cpp
++++ b/Source/Core/Core/State.cpp
+@@ -1088,6 +1088,7 @@ void SetOnAfterLoadCallback(AfterLoadCallbackFunc callback)
+ void Init(Core::System& system)
+ {
+   s_highest_saved_slot = 0;
++  SelectLatestSlot();
+ 
+   s_compress_and_dump_thread.Reset("Savestate Worker",
+                                    std::bind_front(&CompressAndDumpState, std::ref(system)));
+@@ -1125,6 +1126,15 @@ void SetSelectedSlot(u32 slot)
+   s_selected_slot = std::clamp<u32>(slot, 1, NUM_STATES);
+ }
+ 
++void SelectLatestSlot()
++{
++  const std::vector<SlotWithTimestamp> used_slots = GetUsedSlotsWithTimestamp();
++  // The higher slot wins if two have the same time.
++  const auto latest = std::ranges::max_element(
++      used_slots, {}, [](const SlotWithTimestamp& s) { return std::pair(s.timestamp, s.slot); });
++  SetSelectedSlot(latest == used_slots.end() ? 1 : latest->slot);
++}
++
+ void SelectSlot(u32 slot)
+ {
+   SetSelectedSlot(slot);
+diff --git a/Source/Core/Core/State.h b/Source/Core/Core/State.h
+index e19d042..d32b5d3 100644
+--- a/Source/Core/Core/State.h
++++ b/Source/Core/Core/State.h
+@@ -134,6 +134,10 @@ void Load(Core::System& system, u32 slot);
+ u32 GetSelectedSlot();
+ void SetSelectedSlot(u32 slot);
+ 
++// Selects the slot with the most recent savestate for the current game, or the first slot if there
++// is none. This happens on its own when a game starts.
++void SelectLatestSlot();
++
+ // Also shows the slot and its screenshot on screen.
+ void SelectSlot(u32 slot);
+ 
+diff --git a/Source/Core/VideoCommon/OnScreenUI.cpp b/Source/Core/VideoCommon/OnScreenUI.cpp
+index e2abd3a..532e6c6 100644
+--- a/Source/Core/VideoCommon/OnScreenUI.cpp
++++ b/Source/Core/VideoCommon/OnScreenUI.cpp
+@@ -123,7 +123,7 @@ OnScreenUI::~OnScreenUI()
+   std::unique_lock<std::mutex> imgui_lock(m_imgui_mutex);
+ 
+   ImGui::EndFrame();
+-  QuickMenu::ReleaseTextures();
++  QuickMenu::OnGameClosed();
+   GuideWindow::Release();
+ #ifdef USE_RETRO_ACHIEVEMENTS
+   AchievementOverlay::Release();
+diff --git a/Source/Core/VideoCommon/QuickMenu.cpp b/Source/Core/VideoCommon/QuickMenu.cpp
+index 13b4cab..b484aba 100644
+--- a/Source/Core/VideoCommon/QuickMenu.cpp
++++ b/Source/Core/VideoCommon/QuickMenu.cpp
+@@ -160,7 +160,25 @@ struct CheatRow
+   bool favorite;
+ };
+ 
++// Where the menu was closed
++struct Position
++{
++  std::string game_id;
++  u16 game_revision = 0;
++  Page page = Page::Main;
++  size_t selected = 0;
++  std::string selected_label;
++  size_t first_visible = 0;
++  size_t main_page_selected = 0;
++#ifdef USE_RETRO_ACHIEVEMENTS
++  AchievementList::View achievements;
++  AchievementManager::SoundType sound_type = AchievementManager::SoundType::Unlock;
++#endif  // USE_RETRO_ACHIEVEMENTS
++};
++
+ std::atomic<bool> s_open = false;
++// Set when the game that the menu was used in has been closed.
++std::atomic<bool> s_forget_position = false;
+ std::atomic<bool> s_game_input_blocked = false;
+ std::atomic<bool> s_redraw_pending = false;
+ std::atomic<u32> s_keys_held = 0;
+@@ -174,6 +192,7 @@ std::vector<Row> s_rows;
+ size_t s_selected = 0;
+ size_t s_first_visible = 0;
+ size_t s_main_page_selected = 0;
++std::optional<Position> s_position;
+ bool s_asked = false;
+ // Held since before the menu was opened. They count once they have been released.
+ u32 s_ignored_buttons = 0;
+@@ -1423,6 +1442,91 @@ Action Press(u32 button)
+   }
+ }
+ 
++#ifdef USE_RETRO_ACHIEVEMENTS
++// The achievements may be in a different order now, because some have been unlocked.
++AchievementList::View RestoreAchievements(const AchievementList::View& previous,
++                                          std::shared_ptr<const AchievementList::List> list)
++{
++  AchievementList::View view{.list = std::move(list)};
++  if (!previous.list || previous.set >= previous.list->sets.size())
++    return view;
++
++  const AchievementList::Set& previous_set = previous.list->sets[previous.set];
++  const auto set = std::ranges::find(view.list->sets, previous_set.id, &AchievementList::Set::id);
++  if (set == view.list->sets.end())
++    return view;
++
++  view.set = set - view.list->sets.begin();
++  for (size_t i = 0; i < set->achievements.size(); ++i)
++  {
++    const auto it = std::ranges::find(previous_set.achievements, set->achievements[i].id,
++                                      &AchievementList::Achievement::id);
++    const size_t previous_index = it - previous_set.achievements.begin();
++    if (previous.opened.contains(previous_index))
++      view.opened.insert(i);
++    if (it != previous_set.achievements.end() && previous_index == previous.selected)
++      view.selected = i;
++  }
++  return view;
++}
++#endif  // USE_RETRO_ACHIEVEMENTS
++
++void StorePosition()
++{
++#ifdef USE_RETRO_ACHIEVEMENTS
++  // The list that is opened with its own hotkey isn't a place in the menu.
++  if (s_started_with_achievements)
++    return;
++  if (s_page == Page::Achievements)
++    s_achievements.selected = s_selected;
++#endif  // USE_RETRO_ACHIEVEMENTS
++
++  s_position =
++      Position{.game_id = s_game_id,
++               .game_revision = s_game_revision,
++               .page = s_page,
++               .selected = s_selected,
++               .selected_label = s_rows[s_selected].label,
++               .first_visible = s_first_visible,
++               .main_page_selected = s_page == Page::Main ? s_selected : s_main_page_selected};
++#ifdef USE_RETRO_ACHIEVEMENTS
++  s_position->achievements = s_achievements;
++  s_position->sound_type = s_sound_type;
++#endif  // USE_RETRO_ACHIEVEMENTS
++}
++
++// Expects the main page to be shown.
++void RestorePosition(const Position& position)
++{
++  s_selected = std::min(position.main_page_selected, s_rows.size() - 1);
++#ifdef USE_RETRO_ACHIEVEMENTS
++  s_sound_type = position.sound_type;
++  s_achievements = RestoreAchievements(position.achievements, s_achievements.list);
++#endif  // USE_RETRO_ACHIEVEMENTS
++  if (position.page != Page::Main)
++    ShowPage(position.page);
++
++  s_first_visible = position.first_visible;
++#ifdef USE_RETRO_ACHIEVEMENTS
++  if (s_page == Page::Achievements)
++  {
++    s_selected = std::min(s_achievements.selected, s_rows.size() - 1);
++    return;
++  }
++#endif  // USE_RETRO_ACHIEVEMENTS
++
++  // The rows may have changed, for example because cheats were added in the main window.
++  s_selected = std::min(position.selected, s_rows.size() - 1);
++  if (s_rows[s_selected].label != position.selected_label)
++  {
++    const auto it = std::ranges::find(s_rows, position.selected_label, &Row::label);
++    if (it != s_rows.end())
++      s_selected = it - s_rows.begin();
++  }
++  if (!IsEnabled(s_rows[s_selected]))
++    MoveSelection(-1);
++}
++
+ void UpdatePicture(std::shared_ptr<const State::Screenshot> picture)
+ {
+   if (s_picture == picture)
+@@ -1443,6 +1547,15 @@ void UpdatePicture(std::shared_ptr<const State::Screenshot> picture)
+   }
+ }
+ 
++void ReleaseTextures()
++{
++  s_picture_texture.reset();
++  s_picture.reset();
++#ifdef USE_RETRO_ACHIEVEMENTS
++  AchievementList::ReleaseTextures();
++#endif  // USE_RETRO_ACHIEVEMENTS
++}
++
+ bool IsHeld(const ControllerEmu::ControlGroup* group, size_t index)
+ {
+   return group->controls[index]->control_ref->GetState<bool>();
+@@ -1568,6 +1681,12 @@ void Open(u32 held_buttons, StartPage start_page)
+   s_game_revision = SConfig::GetInstance().GetRevision();
+   s_ignored_buttons = held_buttons;
+   s_previous_buttons = 0;
++  if (s_forget_position.exchange(false) ||
++      (s_position &&
++       (s_position->game_id != s_game_id || s_position->game_revision != s_game_revision)))
++  {
++    s_position.reset();
++  }
+   RefreshSlot();
+ #ifdef USE_RETRO_ACHIEVEMENTS
+   s_achievements = {.list = AchievementList::Load()};
+@@ -1576,6 +1695,8 @@ void Open(u32 held_buttons, StartPage start_page)
+ #else
+   ShowPage(Page::Main);
+ #endif  // USE_RETRO_ACHIEVEMENTS
++  if (s_position && start_page == StartPage::Main)
++    RestorePosition(*s_position);
+   UpdateView();
+   s_redraw_pending = false;
+   s_open = true;
+@@ -1584,6 +1705,7 @@ void Open(u32 held_buttons, StartPage start_page)
+ void Close()
+ {
+   s_open = false;
++  StorePosition();
+   StopMovingCheat();
+   ApplyCheats();
+   SaveChangedSettings();
+@@ -1697,13 +1819,10 @@ void ReleaseKeys()
+   s_keys_held = 0;
+ }
+ 
+-void ReleaseTextures()
++void OnGameClosed()
+ {
+-  s_picture_texture.reset();
+-  s_picture.reset();
+-#ifdef USE_RETRO_ACHIEVEMENTS
+-  AchievementList::ReleaseTextures();
+-#endif  // USE_RETRO_ACHIEVEMENTS
++  ReleaseTextures();
++  s_forget_position = true;
+ }
+ 
+ void Draw()
+diff --git a/Source/Core/VideoCommon/QuickMenu.h b/Source/Core/VideoCommon/QuickMenu.h
+index 7453972..1804c0c 100644
+--- a/Source/Core/VideoCommon/QuickMenu.h
++++ b/Source/Core/VideoCommon/QuickMenu.h
+@@ -55,6 +55,8 @@ enum class StartPage
+   // Going back from this page resumes the game.
+   Achievements,
+ };
++// The main start page opens the menu where it was closed, if that was in the same game and the game
++// hasn't been closed since.
+ void Open(u32 held_buttons, StartPage start_page = StartPage::Main);
+ void Close();
+ bool IsOpen();
+@@ -82,5 +84,5 @@ void ReleaseKeys();
+ // Called from the video thread, during an ImGui frame.
+ void Draw();
+ // Has to be called before the graphics backend shuts down.
+-void ReleaseTextures();
++void OnGameClosed();
+ }  // namespace QuickMenu
+diff --git a/Source/UnitTests/Core/StateSlotsTest.cpp b/Source/UnitTests/Core/StateSlotsTest.cpp
+index a862fab..10fa0e3 100644
+--- a/Source/UnitTests/Core/StateSlotsTest.cpp
++++ b/Source/UnitTests/Core/StateSlotsTest.cpp
+@@ -9,6 +9,7 @@
+ #include "Common/CommonTypes.h"
+ #include "Common/Config/Config.h"
+ #include "Common/FileUtil.h"
++#include "Common/IOFile.h"
+ 
+ #include "Core/ConfigManager.h"
+ #include "Core/State.h"
+@@ -84,6 +85,41 @@ TEST_F(StateSlotsTest, CyclesThroughAllSlots)
+   EXPECT_EQ(State::GetSelectedSlot(), 999u);
+ }
+ 
++TEST_F(StateSlotsTest, SelectsTheLatestState)
++{
++  const auto create_state = [this](const std::string& name, double time) {
++    State::StateHeaderLegacy header{};
++    header.time = time;
++    File::IOFile(m_directory + name, "wb").WriteArray(&header, 1);
++  };
++
++  // The previous game may have left any slot selected.
++  State::SetSelectedSlot(7);
++  State::SelectLatestSlot();
++  EXPECT_EQ(State::GetSelectedSlot(), 1u);
++
++  create_state(m_game_id + ".s02", 100.0);
++  create_state(m_game_id + ".s05", 200.5);
++  State::SelectLatestSlot();
++  EXPECT_EQ(State::GetSelectedSlot(), 5u);
++
++  // Overwriting an earlier slot makes it the latest.
++  create_state(m_game_id + ".s02", 200.75);
++  State::SelectLatestSlot();
++  EXPECT_EQ(State::GetSelectedSlot(), 2u);
++
++  // Other games, damaged files and screenshots don't count.
++  create_state("A" + m_game_id + ".s09", 900.0);
++  create_state(m_game_id + ".s10.png", 900.0);
++  CreateFile(m_game_id + ".s11");
++  State::SelectLatestSlot();
++  EXPECT_EQ(State::GetSelectedSlot(), 2u);
++
++  create_state(m_game_id + ".s120", 300.0);
++  State::SelectLatestSlot();
++  EXPECT_EQ(State::GetSelectedSlot(), 120u);
++}
++
+ TEST_F(StateSlotsTest, DeletesOnlySlotsOfTheGame)
+ {
+   for (const char* suffix : {".s01", ".s01.png", ".s01.dtm", ".s120", ".s120.png"})
+-- 
+2.43.0
+
