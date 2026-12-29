@@ -25,7 +25,12 @@ Claude-Session: https://claude.ai/code/session_01ULKiPrFJC4hwf3DNmzpxFi
 ---
  Data/Sys/Resources/achievements_arrow.png     | Bin 0 -> 546 bytes
  Data/Sys/Resources/achievements_check.png     | Bin 0 -> 814 bytes
- Source/Core/Core/AchievementManager.cpp       |  67 ++--
+ Source/Core/Core/AchievementManager.cpp       |  73 +++--
+ Source/Core/Core/AchievementManager.h         |   3 +
+ Source/Core/Core/Core.cpp                     |   2 +-
+ Source/Core/Core/CoreTiming.cpp               |   3 +-
+ Source/Core/Core/HW/VideoInterface.cpp        |   3 +-
+ Source/Core/Core/State.cpp                    |   2 +-
  .../AchievementLeaderboardWidget.cpp          |   2 +-
  .../AchievementNotificationsWidget.cpp        |  51 ++-
  .../AchievementNotificationsWidget.h          |  11 +-
@@ -34,17 +39,17 @@ Claude-Session: https://claude.ai/code/session_01ULKiPrFJC4hwf3DNmzpxFi
  .../Achievements/AchievementSampleWindow.h    |  45 +++
  .../Achievements/AchievementsWindow.cpp       |  91 ++++++
  Source/Core/DolphinQt/CMakeLists.txt          |   2 +
- Source/Core/DolphinQt/HotkeyScheduler.cpp     |  39 ++-
+ Source/Core/DolphinQt/HotkeyScheduler.cpp     |  41 ++-
  Source/Core/DolphinQt/HotkeyScheduler.h       |   5 +
  Source/Core/DolphinQt/MainWindow.cpp          |   4 +
  Source/Core/VideoCommon/AchievementCanvas.h   |  28 ++
- .../Core/VideoCommon/AchievementOverlay.cpp   |  57 +++-
+ .../Core/VideoCommon/AchievementOverlay.cpp   |  64 +++-
  Source/Core/VideoCommon/AchievementOverlay.h  |   8 +-
  Source/Core/VideoCommon/AchievementSample.cpp | 303 ++++++++++++++++++
  Source/Core/VideoCommon/AchievementSample.h   |  34 ++
  Source/Core/VideoCommon/CMakeLists.txt        |   2 +
  Source/Core/VideoCommon/OnScreenUI.cpp        |  27 +-
- 21 files changed, 789 insertions(+), 92 deletions(-)
+ 26 files changed, 810 insertions(+), 99 deletions(-)
  create mode 100644 Data/Sys/Resources/achievements_arrow.png
  create mode 100644 Data/Sys/Resources/achievements_check.png
  create mode 100644 Source/Core/DolphinQt/Achievements/AchievementSampleWindow.cpp
@@ -98,7 +103,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/Source/Core/Core/AchievementManager.cpp b/Source/Core/Core/AchievementManager.cpp
-index c24ea25..a1623cc 100644
+index c24ea25..2f95af6 100644
 --- a/Source/Core/Core/AchievementManager.cpp
 +++ b/Source/Core/Core/AchievementManager.cpp
 @@ -45,7 +45,6 @@
@@ -153,7 +158,20 @@ index c24ea25..a1623cc 100644
    }
    return can_pause;
  }
-@@ -728,10 +732,10 @@ bool AchievementManager::ShouldCodeBeActivated(const T& code, std::string_view g
+@@ -680,6 +684,12 @@ bool AchievementManager::IsHardcoreModeActive() const
+   return rc_client_is_processing_required(m_client);
+ }
+ 
++void AchievementManager::ShowHardcoreNote(std::string title)
++{
++  AchievementOverlay::ShowNote(
++      {.label = "Hardcore mode", .title = std::move(title), .is_important = true});
++}
++
+ template <typename T>
+ void AchievementManager::FilterApprovedIni(std::vector<T>& codes, std::string_view game_id,
+                                            u16 revision) const
+@@ -728,10 +738,10 @@ bool AchievementManager::ShouldCodeBeActivated(const T& code, std::string_view g
    if (IsApprovedCode(code, game_id, revision))
      return true;
  
@@ -168,7 +186,7 @@ index c24ea25..a1623cc 100644
  
    return false;
  }
-@@ -1432,19 +1436,16 @@ void AchievementManager::HandleAchievementTriggeredEvent(const rc_client_event_t
+@@ -1432,19 +1442,16 @@ void AchievementManager::HandleAchievementTriggeredEvent(const rc_client_event_t
    {
    case RC_CLIENT_RAINTEGRATION_ACHIEVEMENT_STATE_LOCAL:
      // Achievement only exists locally and has not been uploaded.
@@ -191,7 +209,7 @@ index c24ea25..a1623cc 100644
      break;
    default:
      break;
-@@ -1452,13 +1453,23 @@ void AchievementManager::HandleAchievementTriggeredEvent(const rc_client_event_t
+@@ -1452,13 +1459,23 @@ void AchievementManager::HandleAchievementTriggeredEvent(const rc_client_event_t
  #endif  // RC_CLIENT_SUPPORTS_RAINTEGRATION
  }
  
@@ -218,7 +236,7 @@ index c24ea25..a1623cc 100644
    }
    auto& instance = AchievementManager::GetInstance();
    instance.PlayAudioCue(SoundType::Leaderboard);
-@@ -1469,8 +1480,7 @@ void AchievementManager::HandleLeaderboardFailedEvent(const rc_client_event_t* c
+@@ -1469,8 +1486,7 @@ void AchievementManager::HandleLeaderboardFailedEvent(const rc_client_event_t* c
  {
    if (Config::Get(Config::RA_LEADERBOARD_TRACKER_ENABLED))
    {
@@ -228,7 +246,7 @@ index c24ea25..a1623cc 100644
    }
    auto& instance = AchievementManager::GetInstance();
    instance.PlayAudioCue(SoundType::LeaderboardCancel);
-@@ -1482,10 +1492,9 @@ void AchievementManager::HandleLeaderboardSubmittedEvent(const rc_client_event_t
+@@ -1482,10 +1498,9 @@ void AchievementManager::HandleLeaderboardSubmittedEvent(const rc_client_event_t
    auto& instance = AchievementManager::GetInstance();
    if (Config::Get(Config::RA_LEADERBOARD_TRACKER_ENABLED))
    {
@@ -242,6 +260,95 @@ index c24ea25..a1623cc 100644
    }
    instance.PlayAudioCue(SoundType::LeaderboardSubmit);
    instance.FetchBoardInfo(client_event->leaderboard->id);
+diff --git a/Source/Core/Core/AchievementManager.h b/Source/Core/Core/AchievementManager.h
+index d573780..fa11136 100644
+--- a/Source/Core/Core/AchievementManager.h
++++ b/Source/Core/Core/AchievementManager.h
+@@ -148,6 +148,8 @@ public:
+ 
+   std::recursive_mutex& GetLock();
+   bool IsHardcoreModeActive() const;
++  // Says that something didn't happen because of hardcore mode.
++  static void ShowHardcoreNote(std::string title);
+ 
+   void FilterApprovedPatches(std::vector<PatchEngine::Patch>& patches, std::string_view game_id,
+                              u16 revision) const;
+@@ -372,6 +374,7 @@ public:
+   };
+ 
+   constexpr bool IsHardcoreModeActive() { return false; }
++  static void ShowHardcoreNote(std::string) {}
+ 
+   constexpr bool ShouldGeckoCodeBeActivated(const Gecko::GeckoCode& code, std::string_view game_id,
+                                             u16 revision)
+diff --git a/Source/Core/Core/Core.cpp b/Source/Core/Core/Core.cpp
+index fa6863a..dd88c52 100644
+--- a/Source/Core/Core/Core.cpp
++++ b/Source/Core/Core/Core.cpp
+@@ -1011,7 +1011,7 @@ void DoFrameStep(Core::System& system)
+ {
+   if (AchievementManager::GetInstance().IsHardcoreModeActive())
+   {
+-    OSD::AddMessage("Frame stepping is disabled in RetroAchievements hardcore mode");
++    AchievementManager::ShowHardcoreNote("Frame stepping is not allowed");
+     return;
+   }
+ 
+diff --git a/Source/Core/Core/CoreTiming.cpp b/Source/Core/Core/CoreTiming.cpp
+index 1fa39d7..fd9721c 100644
+--- a/Source/Core/Core/CoreTiming.cpp
++++ b/Source/Core/Core/CoreTiming.cpp
+@@ -26,7 +26,6 @@
+ #include "Core/System.h"
+ 
+ #include "VideoCommon/Fifo.h"
+-#include "VideoCommon/OnScreenDisplay.h"
+ #include "VideoCommon/PerformanceMetrics.h"
+ #include "VideoCommon/VideoBackendBase.h"
+ #include "VideoCommon/VideoConfig.h"
+@@ -161,7 +160,7 @@ void CoreTimingManager::RefreshConfig()
+       Config::Get(Config::MAIN_EMULATION_SPEED) > 0.0f)
+   {
+     Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 1.0f);
+-    OSD::AddMessage("Minimum speed is 100% in Hardcore Mode");
++    AchievementManager::ShowHardcoreNote("The minimum speed is 100%");
+   }
+ 
+   UpdateSpeedLimit(GetTicks(), Config::Get(Config::MAIN_EMULATION_SPEED));
+diff --git a/Source/Core/Core/HW/VideoInterface.cpp b/Source/Core/Core/HW/VideoInterface.cpp
+index dff0599..b6f106e 100644
+--- a/Source/Core/Core/HW/VideoInterface.cpp
++++ b/Source/Core/Core/HW/VideoInterface.cpp
+@@ -13,7 +13,6 @@
+ #include "Common/Config/Config.h"
+ #include "Common/Logging/Log.h"
+ 
+-#include "VideoCommon/OnScreenDisplay.h"
+ #include "VideoCommon/PerformanceMetrics.h"
+ 
+ #include "Core/AchievementManager.h"
+@@ -196,7 +195,7 @@ void VideoInterfaceManager::RefreshConfig()
+   {
+     Config::SetCurrent(Config::MAIN_VI_OVERCLOCK, 1.0f);
+     m_config_vi_oc_factor = 1.0f;
+-    OSD::AddMessage("Minimum VBI frequency is 100% in Hardcore Mode");
++    AchievementManager::ShowHardcoreNote("The minimum VBI frequency is 100%");
+   }
+   UpdateRefreshRate();
+ }
+diff --git a/Source/Core/Core/State.cpp b/Source/Core/Core/State.cpp
+index 5efebce..3771b3f 100644
+--- a/Source/Core/Core/State.cpp
++++ b/Source/Core/Core/State.cpp
+@@ -231,7 +231,7 @@ static bool CheckIfStateLoadIsAllowed(Core::System& system)
+ 
+   if (AchievementManager::GetInstance().IsHardcoreModeActive())
+   {
+-    OSD::AddMessage("Loading savestates is disabled in RetroAchievements hardcore mode");
++    AchievementManager::ShowHardcoreNote("Loading save states is not allowed");
+     return false;
+   }
+ 
 diff --git a/Source/Core/DolphinQt/Achievements/AchievementLeaderboardWidget.cpp b/Source/Core/DolphinQt/Achievements/AchievementLeaderboardWidget.cpp
 index 4b33a90..336318f 100644
 --- a/Source/Core/DolphinQt/Achievements/AchievementLeaderboardWidget.cpp
@@ -714,7 +821,7 @@ index 9d8a62f..27a5ac2 100644
    Achievements/AchievementSettingsWidget.h
    Achievements/AchievementsWindow.cpp
 diff --git a/Source/Core/DolphinQt/HotkeyScheduler.cpp b/Source/Core/DolphinQt/HotkeyScheduler.cpp
-index d6c5765..8b66881 100644
+index d6c5765..d838c54 100644
 --- a/Source/Core/DolphinQt/HotkeyScheduler.cpp
 +++ b/Source/Core/DolphinQt/HotkeyScheduler.cpp
 @@ -200,12 +200,24 @@ static void CloseQuickMenuAndResume(void (*before_resuming)(Core::System&) = nul
@@ -792,6 +899,15 @@ index d6c5765..8b66881 100644
        // Open
        if (IsHotkey(HK_OPEN))
          emit Open();
+@@ -904,7 +925,7 @@ void HotkeyScheduler::Run()
+ 
+       const bool hardcore = AchievementManager::GetInstance().IsHardcoreModeActive();
+       if (hardcore)
+-        OSD::AddMessage("Free Look is Disabled in Hardcore Mode");
++        AchievementManager::ShowHardcoreNote("Free Look is not allowed");
+       else
+         OSD::AddMessage(fmt::format("Free Look: {}", new_value ? "Enabled" : "Disabled"));
+     }
 diff --git a/Source/Core/DolphinQt/HotkeyScheduler.h b/Source/Core/DolphinQt/HotkeyScheduler.h
 index e7707d2..1f29a2a 100644
 --- a/Source/Core/DolphinQt/HotkeyScheduler.h
@@ -891,10 +1007,10 @@ index 188e67f..8e59e73 100644
    if (texture)
    {
 diff --git a/Source/Core/VideoCommon/AchievementOverlay.cpp b/Source/Core/VideoCommon/AchievementOverlay.cpp
-index 0c206d2..451cf7a 100644
+index 0c206d2..b7cb48b 100644
 --- a/Source/Core/VideoCommon/AchievementOverlay.cpp
 +++ b/Source/Core/VideoCommon/AchievementOverlay.cpp
-@@ -162,7 +162,27 @@ void AddPopup(Popup popup)
+@@ -162,7 +162,34 @@ void AddPopup(Popup popup)
      return;
    }
    std::lock_guard lock(s_mutex);
@@ -904,6 +1020,13 @@ index 0c206d2..451cf7a 100644
 +    const auto* const other_note = std::get_if<Note>(&other);
 +    return other_note && other_note->is_leaderboard && note && note->is_leaderboard;
 +  };
++  // Pressing a hotkey again shouldn't make the same message wait in line.
++  if (note && !note->is_leaderboard && !s_popups.empty() && !s_popup_closing)
++  {
++    const auto* const last_note = std::get_if<Note>(&s_popups.back());
++    if (last_note && last_note->title == note->title && last_note->text == note->text)
++      return;
++  }
 +  if (!s_popups.empty())
 +  {
 +    // Messages must not hold up what was earned. The one that is shown fades out.
@@ -923,7 +1046,7 @@ index 0c206d2..451cf7a 100644
  }
  
  void ResetPopup()
-@@ -599,7 +619,7 @@ void DrawPopup(ImDrawList* draw_list, float delta)
+@@ -599,7 +626,7 @@ void DrawPopup(ImDrawList* draw_list, float delta)
    else if (const auto* const note = std::get_if<Note>(&popup))
    {
      DrawSmallPopup(draw_list,
@@ -932,7 +1055,7 @@ index 0c206d2..451cf7a 100644
                      .title = note->title,
                      .description = note->text,
                      .has_badge = note->badge.width != 0,
-@@ -831,6 +851,34 @@ float DrawTrackers(ImDrawList* draw_list, float delta)
+@@ -831,6 +858,34 @@ float DrawTrackers(ImDrawList* draw_list, float delta)
    transform.Fade(s_progress_hiding ? 1.0f - s_progress_time / TRACKER_FADE_TIME : 1.0f);
    return min.y;
  }
@@ -967,7 +1090,7 @@ index 0c206d2..451cf7a 100644
  }  // namespace
  
  void ShowUnlock(Unlock unlock)
-@@ -958,7 +1006,7 @@ void LoadFonts(const std::string& fallback_font)
+@@ -958,7 +1013,7 @@ void LoadFonts(const std::string& fallback_font)
    g_text_font = load("Inter-Medium.ttf");
  }
  
@@ -976,7 +1099,7 @@ index 0c206d2..451cf7a 100644
  {
    // A long time without a frame, such as while the game is paused, doesn't count.
    const float delta = std::min(ImGui::GetIO().DeltaTime, 0.1f);
-@@ -970,14 +1018,13 @@ float Draw()
+@@ -970,14 +1025,13 @@ float Draw()
    std::lock_guard manager_lock(AchievementManager::GetInstance().GetLock());
    std::lock_guard lock(s_mutex);
    UpdateTrackers(delta);
