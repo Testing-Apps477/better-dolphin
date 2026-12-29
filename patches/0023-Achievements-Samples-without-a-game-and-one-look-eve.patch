@@ -1,0 +1,1438 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 00:37:02 +0000
+Subject: [PATCH] =?UTF-8?q?=F0=9F=A4=96=20Achievements:=20Samples=20withou?=
+ =?UTF-8?q?t=20a=20game,=20and=20one=20look=20everywhere?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- "Show a Sample Popup", "Show the Set Complete Popup" and "Show Sample
+  Trackers" also work without a game. A transparent window over Dolphin's
+  main window shows them, drawn by the same code without a graphics
+  backend, with their sounds.
+- The messages about leaderboards and hardcore mode, which still used the
+  default on-screen text, are popups like the others. The live values of
+  leaderboards are shown above the trackers.
+- Dolphin's own achievements window has the same colors and font as the
+  list in the quick menu.
+- Fix the Open Achievements hotkey doing nothing without a game: checking
+  whether it was held used up the press. It also works while Dolphin's main
+  window has focus then.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPrFJC4hwf3DNmzpxFi
+---
+ Data/Sys/Resources/achievements_arrow.png     | Bin 0 -> 546 bytes
+ Data/Sys/Resources/achievements_check.png     | Bin 0 -> 814 bytes
+ Source/Core/Core/AchievementManager.cpp       |  67 ++--
+ .../AchievementLeaderboardWidget.cpp          |   2 +-
+ .../AchievementNotificationsWidget.cpp        |  51 ++-
+ .../AchievementNotificationsWidget.h          |  11 +-
+ .../AchievementProgressWidget.cpp             |   1 -
+ .../Achievements/AchievementSampleWindow.cpp  | 104 ++++++
+ .../Achievements/AchievementSampleWindow.h    |  45 +++
+ .../Achievements/AchievementsWindow.cpp       |  91 ++++++
+ Source/Core/DolphinQt/CMakeLists.txt          |   2 +
+ Source/Core/DolphinQt/HotkeyScheduler.cpp     |  39 ++-
+ Source/Core/DolphinQt/HotkeyScheduler.h       |   5 +
+ Source/Core/DolphinQt/MainWindow.cpp          |   4 +
+ Source/Core/VideoCommon/AchievementCanvas.h   |  28 ++
+ .../Core/VideoCommon/AchievementOverlay.cpp   |  57 +++-
+ Source/Core/VideoCommon/AchievementOverlay.h  |   8 +-
+ Source/Core/VideoCommon/AchievementSample.cpp | 303 ++++++++++++++++++
+ Source/Core/VideoCommon/AchievementSample.h   |  34 ++
+ Source/Core/VideoCommon/CMakeLists.txt        |   2 +
+ Source/Core/VideoCommon/OnScreenUI.cpp        |  27 +-
+ 21 files changed, 789 insertions(+), 92 deletions(-)
+ create mode 100644 Data/Sys/Resources/achievements_arrow.png
+ create mode 100644 Data/Sys/Resources/achievements_check.png
+ create mode 100644 Source/Core/DolphinQt/Achievements/AchievementSampleWindow.cpp
+ create mode 100644 Source/Core/DolphinQt/Achievements/AchievementSampleWindow.h
+ create mode 100644 Source/Core/VideoCommon/AchievementSample.cpp
+ create mode 100644 Source/Core/VideoCommon/AchievementSample.h
+
+diff --git a/Data/Sys/Resources/achievements_arrow.png b/Data/Sys/Resources/achievements_arrow.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..86fe0389e6983660ddd1979eefddf47306828b4b
+GIT binary patch
+literal 546
+zcmV+-0^R+IP)<h;3K|Lk000e1NJLTq001BW001Be1^@s6b9#F80005$Nkl<Zc%1E)
+z&2G~`6oqF<BU*$gyh~mJb%9g~Bm`1+hy@SD+7HmD@QQ_NJ2A$=sD#*#Q)*{^eORPJ
+zT?uSAO#um?l_lSMzjJ4<Jwr&ZUcLTR0iXcrU#SD&o_V$`47P<^mi05YUbBr(2_fX<
+z#J?Yg*x%NK$*I?AT?ymT%j8j1>L4m~bh_ZLF5m5Sg_~G+!Jb8h4x+V=Cb@c1XZ$LO
+z0-&=Q4*X2SX9@@}fS3c$yc`okh;3uo1~)NI!j7Xt>8RM$@G_o<OFT9#6MxMOr4-)=
+zgo2Pg&PgR0muxMoM~4URoq0JPji_ugVcQsvMpQZpJAU|JXh~U7#)Ooj(v*-vL08Rl
+zU}3XwUdms_9GK=pdkI(5T<DlJuSC7`S*g`Dmz9@rHCYOErU5S%ZwToyPbR>b^Ks0&
+znP`M7z)9Bc>J7Ha43RT0TTIx)uJD@-@%65LXCmQa6Wa#2ZM$`NZ*1ZV2PP?h?xyVN
+z=e1VT)sEp!CftPSU?t&a0)8g+$8!ZYVS4BAW)ocdnZRTz;U@g<;7umHlq>HpJ8v|>
+zf$%#JoLBfG@GBD=fV<$Yqf&qUROsY%A>I<Q#izEd%+JaWvcnHKo?OB^9=AI)adp<;
+k=FV^{?dsOltJnXnAK+J)#sr17YybcN07*qoM6N<$f?E3hF#rGn
+
+literal 0
+HcmV?d00001
+
+diff --git a/Data/Sys/Resources/achievements_check.png b/Data/Sys/Resources/achievements_check.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d30df363680c5a4c036300869f84e5d4e132343
+GIT binary patch
+literal 814
+zcmV+}1JV46P)<h;3K|Lk000e1NJLTq001BW001Be1^@s6b9#F80008@Nkl<Zc%1E)
+zziVVw9K}E1`{RvZVP%@w_%_KFmJh+*nQ=6-7K$Lq6k?Hp>mOjLP2ASMz``PFESyf!
+zPRVl}NHeXVCIiBPV6j%p`rf_wYw>2o?AsZWV6qEK4h+l;bKg1NGv|D{aEVJi`PeZG
+z1`dYyaj=`#XL*F&&BX5cYcFP3H$QfHx3@^d1t}UhD1%$?zig22#5kuZA~C)8&-C{9
+zjkr;Shb=k>3@wzQv);=E8G$$r)n6E+NqDEx_s8+z=Pkg%D3KS>DCR2>vqFjykq)XN
+zD&GK5uINPw5Eu#|UY`CEu`duq02J$;#`;z@{o&hr`%e-eoFyZJfrU}b*7~1`bFUNY
+z0D#LJvD&MT#-Gf{)BLd|0(K0b&Fd8XEecOrhU`lJBdq^`ST*F<J7T?G9on07<T`(J
+z(S!mhYik|qRpGbtUfZ_T<c_ioKJUFN&V50O0ad{|t110b->a^1=itxTb5r|x%YkO{
+zY`y=cXZ0ta>Cb-c`g<^n%{FUeXerC!@?KZ0-6f?2Di~wYbXQ_}i#rE*VQ3bSw;gES
+zKljp8zT<xt>sHYSV$e`;*VFMHMd6uD>SJ<7v9sRG6XrmWXJ?5A5sfL{h)3i7`#WKw
+zdk;H+5^E8`p)rxPCdDMq@A|yE#bi>?oM_i=Mvh{f)fjKaqw#+8+vVhK0Zrh3pZu*!
+zKSYc{u%P;Yh_Vb6g=JygGN-Y+b?jF8-{kGTfO%_u-rW-CcS$jUDu`gL(Ga)m>FvGj
+zO7C-A_CBF{pl;RSkK40gMp}tKr2yuV-4Y?jqA4o!wTO8eO$pV6^^O$wt3z`GR&-I_
+z&L#l3AGnqXKn%u0irSE$u5Qb)d=pM4HAUg;>3B~=y^XPEwjvTKL{P;TbK1Hs!^x|5
+zkrS!`5qp-p{XZ0i2k?1!E8BQQJ6AU~+jv!d-rWLNyrj+@4M`{OZ+12|Kh5&%Z#3UO
+s(!1VHJ2Mw>p*ayl`#5j8mw58<FHzTaAELK^cmMzZ07*qoM6N<$f_meTJOBUy
+
+literal 0
+HcmV?d00001
+
+diff --git a/Source/Core/Core/AchievementManager.cpp b/Source/Core/Core/AchievementManager.cpp
+index c24ea25..a1623cc 100644
+--- a/Source/Core/Core/AchievementManager.cpp
++++ b/Source/Core/Core/AchievementManager.cpp
+@@ -45,7 +45,6 @@
+ #include "UICommon/DiscordPresence.h"
+ #include "VideoCommon/AchievementOverlay.h"
+ #include "VideoCommon/Assets/CustomTextureData.h"
+-#include "VideoCommon/OnScreenDisplay.h"
+ #include "VideoCommon/VideoEvents.h"
+ 
+ #ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
+@@ -155,7 +154,9 @@ void AchievementManager::PlayAudioCue(SoundType type)
+     m_audio_queue.clear();
+     m_audio_interrupt = true;
+   }
+-  m_audio_queue.push_back({.type = type, .is_test = false});
++  // Samples of the popups can be shown without a running game.
++  const bool is_running = Core::IsRunningOrStarting(Core::System::GetInstance());
++  m_audio_queue.push_back({.type = type, .is_test = !is_running});
+   m_audio_cv.notify_one();
+ }
+ 
+@@ -389,8 +390,10 @@ void AchievementManager::LoadGame(const DiscIO::Volume* volume)
+     WARN_LOG_FMT(ACHIEVEMENTS, "Software format unsupported by AchievementManager.");
+     if (rc_client_get_game_info(m_client))
+     {
+-      OSD::AddMessage("Unsupported media change; disabling achievements.", OSD::Duration::VERY_LONG,
+-                      OSD::Color::RED);
++      AchievementOverlay::ShowNote({.title = "Achievements are off",
++                                    .text = "This change of disc isn't supported.",
++                                    .seconds = 5.0f,
++                                    .is_important = true});
+       CloseGame();
+     }
+     else
+@@ -612,12 +615,13 @@ bool AchievementManager::CanPause()
+   bool can_pause = rc_client_can_pause(m_client, &frames_to_next_pause);
+   if (!can_pause)
+   {
+-    OSD::AddMessage(
+-        fmt::format("RetroAchievements Hardcore Mode:\n"
+-                    "Cannot pause until another {:.2f} seconds have passed.",
+-                    static_cast<float>(frames_to_next_pause) /
+-                        Core::System::GetInstance().GetVideoInterface().GetTargetRefreshRate()),
+-        OSD::Duration::VERY_LONG, OSD::Color::RED);
++    AchievementOverlay::ShowNote(
++        {.title = "You can't pause again yet",
++         .text = fmt::format(
++             "Hardcore mode allows it in {:.1f} seconds.",
++             static_cast<float>(frames_to_next_pause) /
++                 Core::System::GetInstance().GetVideoInterface().GetTargetRefreshRate()),
++         .is_important = true});
+   }
+   return can_pause;
+ }
+@@ -728,10 +732,10 @@ bool AchievementManager::ShouldCodeBeActivated(const T& code, std::string_view g
+   if (IsApprovedCode(code, game_id, revision))
+     return true;
+ 
+-  OSD::AddMessage(fmt::format("Failed to verify code {} for game ID {}.", code.name, game_id),
+-                  OSD::Duration::VERY_LONG, OSD::Color::RED);
+-  OSD::AddMessage("Disable hardcore mode to enable this code.", OSD::Duration::VERY_LONG,
+-                  OSD::Color::RED);
++  AchievementOverlay::ShowNote({.title = fmt::format("Cheat not allowed: {}", code.name),
++                                .text = "Turn off hardcore mode to use it.",
++                                .seconds = 5.0f,
++                                .is_important = true});
+ 
+   return false;
+ }
+@@ -1432,19 +1436,16 @@ void AchievementManager::HandleAchievementTriggeredEvent(const rc_client_event_t
+   {
+   case RC_CLIENT_RAINTEGRATION_ACHIEVEMENT_STATE_LOCAL:
+     // Achievement only exists locally and has not been uploaded.
+-    OSD::AddMessage("Local achievement; not submitted to site.", OSD::Duration::VERY_LONG,
+-                    OSD::Color::GREEN);
++    AchievementOverlay::ShowNote({.title = "Local achievement, not submitted"});
+     break;
+   case RC_CLIENT_RAINTEGRATION_ACHIEVEMENT_STATE_MODIFIED:
+     // Achievement has been modified locally and differs from the one on the site.
+-    OSD::AddMessage("Modified achievement; not submitted to site.", OSD::Duration::VERY_LONG,
+-                    OSD::Color::GREEN);
++    AchievementOverlay::ShowNote({.title = "Modified achievement, not submitted"});
+     break;
+   case RC_CLIENT_RAINTEGRATION_ACHIEVEMENT_STATE_INSECURE:
+     // The player has done something that we consider cheating like modifying the RAM while playing.
+     // Just indicate that the achievement was only unlocked locally, but don't clarify why.
+-    OSD::AddMessage("Achievement not submitted to site.", OSD::Duration::VERY_LONG,
+-                    OSD::Color::GREEN);
++    AchievementOverlay::ShowNote({.title = "Achievement not submitted"});
+     break;
+   default:
+     break;
+@@ -1452,13 +1453,23 @@ void AchievementManager::HandleAchievementTriggeredEvent(const rc_client_event_t
+ #endif  // RC_CLIENT_SUPPORTS_RAINTEGRATION
+ }
+ 
++// These have a setting of their own.
++static void ShowLeaderboardNote(std::string label, const char* title, std::string text)
++{
++  AchievementOverlay::ShowNote({.label = std::move(label),
++                                .title = title ? title : "",
++                                .text = std::move(text),
++                                .is_important = true,
++                                .is_leaderboard = true});
++}
++
+ void AchievementManager::HandleLeaderboardStartedEvent(const rc_client_event_t* client_event)
+ {
+   if (Config::Get(Config::RA_LEADERBOARD_TRACKER_ENABLED))
+   {
+-    OSD::AddMessage(fmt::format("Attempting leaderboard: {} - {}", client_event->leaderboard->title,
+-                                client_event->leaderboard->description),
+-                    OSD::Duration::VERY_LONG, OSD::Color::GREEN);
++    ShowLeaderboardNote(
++        "Leaderboard attempt", client_event->leaderboard->title,
++        client_event->leaderboard->description ? client_event->leaderboard->description : "");
+   }
+   auto& instance = AchievementManager::GetInstance();
+   instance.PlayAudioCue(SoundType::Leaderboard);
+@@ -1469,8 +1480,7 @@ void AchievementManager::HandleLeaderboardFailedEvent(const rc_client_event_t* c
+ {
+   if (Config::Get(Config::RA_LEADERBOARD_TRACKER_ENABLED))
+   {
+-    OSD::AddMessage(fmt::format("Failed leaderboard: {}", client_event->leaderboard->title),
+-                    OSD::Duration::VERY_LONG, OSD::Color::RED);
++    ShowLeaderboardNote("Leaderboard attempt failed", client_event->leaderboard->title, "");
+   }
+   auto& instance = AchievementManager::GetInstance();
+   instance.PlayAudioCue(SoundType::LeaderboardCancel);
+@@ -1482,10 +1492,9 @@ void AchievementManager::HandleLeaderboardSubmittedEvent(const rc_client_event_t
+   auto& instance = AchievementManager::GetInstance();
+   if (Config::Get(Config::RA_LEADERBOARD_TRACKER_ENABLED))
+   {
+-    OSD::AddMessage(fmt::format("Scored {} on leaderboard: {}",
+-                                client_event->leaderboard->tracker_value,
+-                                client_event->leaderboard->title),
+-                    OSD::Duration::VERY_LONG, OSD::Color::YELLOW);
++    const char* const value = client_event->leaderboard->tracker_value;
++    ShowLeaderboardNote("Leaderboard", client_event->leaderboard->title,
++                        fmt::format("You scored {}", value ? value : "?"));
+   }
+   instance.PlayAudioCue(SoundType::LeaderboardSubmit);
+   instance.FetchBoardInfo(client_event->leaderboard->id);
+diff --git a/Source/Core/DolphinQt/Achievements/AchievementLeaderboardWidget.cpp b/Source/Core/DolphinQt/Achievements/AchievementLeaderboardWidget.cpp
+index 4b33a90..336318f 100644
+--- a/Source/Core/DolphinQt/Achievements/AchievementLeaderboardWidget.cpp
++++ b/Source/Core/DolphinQt/Achievements/AchievementLeaderboardWidget.cpp
+@@ -19,6 +19,7 @@ AchievementLeaderboardWidget::AchievementLeaderboardWidget(QWidget* parent) : QW
+ {
+   m_common_box = new QGroupBox();
+   m_common_layout = new QGridLayout();
++  m_common_layout->setColumnStretch(0, 1);
+ 
+   m_common_box->setLayout(m_common_layout);
+ 
+@@ -26,7 +27,6 @@ AchievementLeaderboardWidget::AchievementLeaderboardWidget(QWidget* parent) : QW
+   layout->setContentsMargins(0, 0, 0, 0);
+   layout->setAlignment(Qt::AlignTop);
+   layout->addWidget(m_common_box);
+-  layout->setSizeConstraint(QLayout::SetFixedSize);
+   setLayout(layout);
+ }
+ 
+diff --git a/Source/Core/DolphinQt/Achievements/AchievementNotificationsWidget.cpp b/Source/Core/DolphinQt/Achievements/AchievementNotificationsWidget.cpp
+index ad79b75..dbb2ad1 100644
+--- a/Source/Core/DolphinQt/Achievements/AchievementNotificationsWidget.cpp
++++ b/Source/Core/DolphinQt/Achievements/AchievementNotificationsWidget.cpp
+@@ -20,6 +20,7 @@
+ #include "Core/Core.h"
+ #include "Core/System.h"
+ 
++#include "DolphinQt/Achievements/AchievementSampleWindow.h"
+ #include "DolphinQt/Config/ConfigControls/ConfigBool.h"
+ #include "DolphinQt/Config/ConfigControls/ConfigChoice.h"
+ #include "DolphinQt/Config/ConfigControls/ConfigSlider.h"
+@@ -42,11 +43,11 @@ AchievementNotificationsWidget::AchievementNotificationsWidget(QWidget* parent)
+ 
+ void AchievementNotificationsWidget::CreateLayout()
+ {
+-  m_preview_hint = new QLabel(tr("Start a game to see a preview. Sounds can be tested any time."));
+-  m_preview_hint->setWordWrap(true);
++  m_sample_hint = new QLabel;
++  m_sample_hint->setWordWrap(true);
+ 
+   auto* const layout = new QVBoxLayout;
+-  layout->addWidget(m_preview_hint);
++  layout->addWidget(m_sample_hint);
+   layout->addWidget(CreateUnlockGroup());
+   layout->addWidget(CreateSetCompleteGroup());
+   layout->addWidget(CreateTrackerGroup());
+@@ -94,7 +95,7 @@ QGroupBox* AchievementNotificationsWidget::CreateUnlockGroup()
+   AddColor(layout, Config::RA_UNLOCK_POPUP_COLOR);
+   AddSound(layout, Config::RA_UNLOCK_SOUND_ENABLED, Config::RA_UNLOCK_SOUND_FILE,
+            Config::RA_UNLOCK_SOUND_VOLUME, AchievementManager::SoundType::Unlock);
+-  AddPreviewButton(layout, &AchievementOverlay::PreviewUnlock);
++  AddSampleButton(layout, tr("Show a Sample Popup"), &AchievementOverlay::PreviewUnlock);
+ 
+   group->setLayout(layout);
+   return group;
+@@ -119,7 +120,8 @@ QGroupBox* AchievementNotificationsWidget::CreateSetCompleteGroup()
+   AddColor(layout, Config::RA_SET_COMPLETE_POPUP_COLOR);
+   AddSound(layout, Config::RA_SET_COMPLETE_SOUND_ENABLED, Config::RA_SET_COMPLETE_SOUND_FILE,
+            Config::RA_SET_COMPLETE_SOUND_VOLUME, AchievementManager::SoundType::SetComplete);
+-  AddPreviewButton(layout, &AchievementOverlay::PreviewSetComplete);
++  AddSampleButton(layout, tr("Show the Set Complete Popup"),
++                  &AchievementOverlay::PreviewSetComplete);
+ 
+   group->setLayout(layout);
+   return group;
+@@ -146,7 +148,7 @@ QGroupBox* AchievementNotificationsWidget::CreateTrackerGroup()
+ 
+   AddSlider(layout, tr("Size:"), 50, 200, 5, tr("%"), Config::RA_TRACKER_SIZE,
+             tr("How large the trackers are. They also grow with the window."));
+-  AddPreviewButton(layout, &AchievementOverlay::PreviewTrackers);
++  AddSampleButton(layout, tr("Show Sample Trackers"), &AchievementOverlay::PreviewTrackers);
+ 
+   group->setLayout(layout);
+   return group;
+@@ -273,22 +275,43 @@ void AchievementNotificationsWidget::AddSound(QGridLayout* layout,
+             tr("How loud the sound is, compared to the volume of the game."));
+ }
+ 
+-void AchievementNotificationsWidget::AddPreviewButton(QGridLayout* layout, void (*show_preview)())
++void AchievementNotificationsWidget::AddSampleButton(QGridLayout* layout, const QString& text,
++                                                     void (*show_sample)())
+ {
+-  auto* const button = new QPushButton(tr("Show Preview in the Game"));
+-  connect(button, &QPushButton::clicked, this, [show_preview] { show_preview(); });
++  auto* const button = new QPushButton(text);
++  connect(button, &QPushButton::clicked, this, [this, show_sample] {
++    show_sample();
++    if (!Core::IsUninitialized(Core::System::GetInstance()))
++      return;
++
++    // Without a game, a window takes its place.
++    if (!m_sample_window)
++    {
++      QWidget* const dialog = window();
++      QWidget* const main_window = dialog->parentWidget();
++      m_sample_window = new AchievementSampleWindow(main_window ? main_window : dialog);
++      connect(this, &QObject::destroyed, m_sample_window, &QObject::deleteLater);
++    }
++    m_sample_window->Start();
++  });
+   layout->addWidget(button, layout->rowCount(), 0, 1, 3);
+-  m_preview_buttons.push_back(button);
++  m_sample_buttons.push_back(button);
+ }
+ 
+ void AchievementNotificationsWidget::Update()
+ {
+   setEnabled(Config::Get(Config::RA_ENABLED));
+ 
+-  const bool is_running = Core::GetState(Core::System::GetInstance()) == Core::State::Running;
+-  m_preview_hint->setVisible(!is_running);
+-  for (QPushButton* const button : m_preview_buttons)
+-    button->setEnabled(is_running);
++  const Core::State state = Core::GetState(Core::System::GetInstance());
++  const bool is_running = state == Core::State::Running;
++  const bool can_show = is_running || state == Core::State::Uninitialized;
++  m_sample_hint->setText(
++      is_running ? tr("The samples show in the game.") :
++      can_show   ? tr("The samples show where the game would be, so you can try your changes "
++                        "without one.") :
++                   tr("Resume the game to see the samples in it."));
++  for (QPushButton* const button : m_sample_buttons)
++    button->setEnabled(can_show);
+ }
+ 
+ #endif  // USE_RETRO_ACHIEVEMENTS
+diff --git a/Source/Core/DolphinQt/Achievements/AchievementNotificationsWidget.h b/Source/Core/DolphinQt/Achievements/AchievementNotificationsWidget.h
+index e3dae1c..ce49aa3 100644
+--- a/Source/Core/DolphinQt/Achievements/AchievementNotificationsWidget.h
++++ b/Source/Core/DolphinQt/Achievements/AchievementNotificationsWidget.h
+@@ -12,13 +12,15 @@
+ #include "Core/AchievementManager.h"
+ 
+ class QGridLayout;
++class AchievementSampleWindow;
+ class QGroupBox;
+ class QLabel;
+ class QPushButton;
+ 
+ namespace Config
+ {
+-template <typename T> class Info;
++template <typename T>
++class Info;
+ }
+ 
+ // How achievements look and sound while playing.
+@@ -40,12 +42,13 @@ private:
+   void AddSound(QGridLayout* layout, const Config::Info<bool>& enabled,
+                 const Config::Info<std::string>& file, const Config::Info<int>& volume,
+                 AchievementManager::SoundType type);
+-  void AddPreviewButton(QGridLayout* layout, void (*show_preview)());
++  void AddSampleButton(QGridLayout* layout, const QString& text, void (*show_sample)());
+ 
+   void Update();
+ 
+-  std::vector<QPushButton*> m_preview_buttons;
+-  QLabel* m_preview_hint;
++  std::vector<QPushButton*> m_sample_buttons;
++  QLabel* m_sample_hint;
++  AchievementSampleWindow* m_sample_window = nullptr;
+ };
+ 
+ #endif  // USE_RETRO_ACHIEVEMENTS
+diff --git a/Source/Core/DolphinQt/Achievements/AchievementProgressWidget.cpp b/Source/Core/DolphinQt/Achievements/AchievementProgressWidget.cpp
+index 70b4214..282e19b 100644
+--- a/Source/Core/DolphinQt/Achievements/AchievementProgressWidget.cpp
++++ b/Source/Core/DolphinQt/Achievements/AchievementProgressWidget.cpp
+@@ -27,7 +27,6 @@ AchievementProgressWidget::AchievementProgressWidget(QWidget* parent) : QWidget(
+   layout->setContentsMargins(0, 0, 0, 0);
+   layout->setAlignment(Qt::AlignTop);
+   layout->addWidget(m_common_box);
+-  layout->setSizeConstraint(QLayout::SetFixedSize);
+   setLayout(layout);
+ }
+ 
+diff --git a/Source/Core/DolphinQt/Achievements/AchievementSampleWindow.cpp b/Source/Core/DolphinQt/Achievements/AchievementSampleWindow.cpp
+new file mode 100644
+index 0000000..b4d4956
+--- /dev/null
++++ b/Source/Core/DolphinQt/Achievements/AchievementSampleWindow.cpp
+@@ -0,0 +1,104 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#ifdef USE_RETRO_ACHIEVEMENTS
++#include "DolphinQt/Achievements/AchievementSampleWindow.h"
++
++#include <algorithm>
++
++#include <QPainter>
++#include <QScreen>
++
++#include "Common/Config/Config.h"
++
++#include "Core/Config/MainSettings.h"
++#include "Core/Core.h"
++#include "Core/System.h"
++
++#include "DolphinQt/Settings.h"
++
++#include "VideoCommon/AchievementOverlay.h"
++#include "VideoCommon/AchievementSample.h"
++
++AchievementSampleWindow::AchievementSampleWindow(QWidget* parent)
++    : QWidget(parent, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
++                          Qt::WindowTransparentForInput | Qt::WindowDoesNotAcceptFocus |
++                          Qt::NoDropShadowWindowHint |
++                          // A window manager's frame would take the clicks.
++                          Qt::X11BypassWindowManagerHint)
++{
++  setAttribute(Qt::WA_TranslucentBackground);
++  setAttribute(Qt::WA_ShowWithoutActivating);
++  setAttribute(Qt::WA_TransparentForMouseEvents);
++
++  m_timer.setInterval(16);
++  m_timer.setTimerType(Qt::PreciseTimer);
++  connect(&m_timer, &QTimer::timeout, this, &AchievementSampleWindow::UpdateFrame);
++  connect(&Settings::Instance(), &Settings::EmulationStateChanged, this, [this](Core::State state) {
++    if (state != Core::State::Uninitialized)
++      Stop();
++  });
++}
++
++AchievementSampleWindow::~AchievementSampleWindow() = default;
++
++void AchievementSampleWindow::Start()
++{
++  const QWidget* const main_window = parentWidget()->window();
++  // Where a game would be
++  setGeometry(Config::Get(Config::MAIN_FULLSCREEN) ? main_window->screen()->geometry() :
++                                                     main_window->geometry());
++  if (!m_sample)
++    m_sample = std::make_unique<AchievementSample>();
++
++  m_elapsed.start();
++  m_timer.start();
++  UpdateFrame();
++  show();
++  raise();
++}
++
++void AchievementSampleWindow::Stop()
++{
++  m_timer.stop();
++  hide();
++  m_image = {};
++}
++
++void AchievementSampleWindow::UpdateFrame()
++{
++  // The graphics backend of a game draws the popups itself.
++  if (!Core::IsUninitialized(Core::System::GetInstance()))
++  {
++    Stop();
++    return;
++  }
++
++  // This isn't drawn by the graphics card, so very large pictures would be slow.
++  constexpr qreal MAX_HEIGHT = 1440.0;
++  const qreal ratio = std::min(devicePixelRatioF(), MAX_HEIGHT / std::max(height(), 1));
++  const int image_width = std::max(static_cast<int>(width() * ratio), 1);
++  const int image_height = std::max(static_cast<int>(height() * ratio), 1);
++  const float seconds = m_elapsed.restart() / 1000.0f;
++
++  if (!m_sample->Draw(image_width, image_height, seconds, &m_pixels))
++  {
++    Stop();
++    return;
++  }
++  m_image = QImage(reinterpret_cast<const uchar*>(m_pixels.data()), image_width, image_height,
++                   QImage::Format_ARGB32_Premultiplied);
++  update();
++}
++
++void AchievementSampleWindow::paintEvent(QPaintEvent*)
++{
++  if (m_image.isNull())
++    return;
++  QPainter painter(this);
++  painter.setRenderHint(QPainter::SmoothPixmapTransform);
++  painter.setCompositionMode(QPainter::CompositionMode_Source);
++  painter.drawImage(rect(), m_image);
++}
++
++#endif  // USE_RETRO_ACHIEVEMENTS
+diff --git a/Source/Core/DolphinQt/Achievements/AchievementSampleWindow.h b/Source/Core/DolphinQt/Achievements/AchievementSampleWindow.h
+new file mode 100644
+index 0000000..04dc854
+--- /dev/null
++++ b/Source/Core/DolphinQt/Achievements/AchievementSampleWindow.h
+@@ -0,0 +1,45 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#ifdef USE_RETRO_ACHIEVEMENTS
++
++#include <memory>
++#include <vector>
++
++#include <QElapsedTimer>
++#include <QImage>
++#include <QTimer>
++#include <QWidget>
++
++#include "Common/CommonTypes.h"
++
++class AchievementSample;
++
++// Shows samples of the popups where the game would be, while no game is running. Everything below
++// it can still be used.
++class AchievementSampleWindow final : public QWidget
++{
++  Q_OBJECT
++public:
++  explicit AchievementSampleWindow(QWidget* parent);
++  ~AchievementSampleWindow() override;
++
++  // The sample has to be started in AchievementOverlay first.
++  void Start();
++
++private:
++  void paintEvent(QPaintEvent* event) override;
++
++  void UpdateFrame();
++  void Stop();
++
++  std::unique_ptr<AchievementSample> m_sample;
++  QTimer m_timer;
++  QElapsedTimer m_elapsed;
++  std::vector<u32> m_pixels;
++  QImage m_image;
++};
++
++#endif  // USE_RETRO_ACHIEVEMENTS
+diff --git a/Source/Core/DolphinQt/Achievements/AchievementsWindow.cpp b/Source/Core/DolphinQt/Achievements/AchievementsWindow.cpp
+index d4b77a3..2b38afd 100644
+--- a/Source/Core/DolphinQt/Achievements/AchievementsWindow.cpp
++++ b/Source/Core/DolphinQt/Achievements/AchievementsWindow.cpp
+@@ -9,11 +9,15 @@
+ #include <rcheevos/include/rc_error.h>
+ 
+ #include <QDialogButtonBox>
++#include <QFontDatabase>
+ #include <QScrollArea>
+ #include <QScrollBar>
+ #include <QTabWidget>
+ #include <QVBoxLayout>
+ 
++#include "Common/CommonPaths.h"
++#include "Common/FileUtil.h"
++
+ #include "Core/AchievementManager.h"
+ 
+ #include "DolphinQt/Achievements/AchievementHeaderWidget.h"
+@@ -21,12 +25,99 @@
+ #include "DolphinQt/Achievements/AchievementNotificationsWidget.h"
+ #include "DolphinQt/Achievements/AchievementProgressWidget.h"
+ #include "DolphinQt/Achievements/AchievementSettingsWidget.h"
++#include "DolphinQt/QtUtils/FromStdString.h"
+ #include "DolphinQt/QtUtils/QueueOnObject.h"
+ #include "DolphinQt/QtUtils/WrapInScrollArea.h"
+ #include "DolphinQt/Settings.h"
+ 
++// The look of the achievements in games. The colors are the ones in
++// VideoCommon/AchievementCanvas.h.
++static QString GetStyle()
++{
++  static const QString s_family = [] {
++    const QString directory = QtUtils::FromStdString(File::GetSysDirectory() + RESOURCES_DIR);
++    QFontDatabase::addApplicationFont(directory + QStringLiteral("/Inter-Bold.ttf"));
++    const int id =
++        QFontDatabase::addApplicationFont(directory + QStringLiteral("/Inter-Medium.ttf"));
++    const QStringList families = QFontDatabase::applicationFontFamilies(id);
++    return families.isEmpty() ? QString{} : families.front();
++  }();
++
++  QString style = QStringLiteral(R"(
++AchievementsWindow {
++  background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1C6BA9, stop:1 #114A7F);
++}
++AchievementsWindow QScrollArea, AchievementsWindow QTabWidget::pane { background: transparent; border: none; }
++QLabel, QCheckBox, QRadioButton { color: #FFFFFF; background: transparent; }
++QLabel:disabled, QCheckBox:disabled { color: #8DB9DA; }
++QGroupBox {
++  background: #2673AF; border: 1px solid #4A9AD2; border-radius: 9px;
++  margin-top: 26px; padding: 8px; color: #FFFFFF; font-weight: bold;
++}
++QGroupBox::title { subcontrol-origin: margin; left: 2px; top: 4px; color: #DAEEFA; background: transparent; }
++AchievementHeaderWidget QGroupBox, AchievementBox { margin-top: 2px; }
++QTabBar { background: transparent; }
++QTabBar::tab {
++  background: #2673AF; color: #DAEEFA; border: 1px solid #4A9AD2; border-radius: 9px;
++  padding: 7px 16px; margin: 2px 6px 8px 0px;
++}
++QTabBar::tab:selected { background: #5ADAFF; color: #06243D; border-color: #FFFFFF; }
++QTabBar::tab:hover:!selected { background: #3383C0; }
++QPushButton {
++  background: #1A5C95; color: #FFFFFF; border: 1px solid #7CD0F5; border-radius: 9px;
++  padding: 6px 14px;
++}
++QPushButton:hover, QPushButton:focus { background: #5ADAFF; color: #06243D; border-color: #FFFFFF; }
++QPushButton:pressed { background: #0090FF; color: #FFFFFF; }
++QPushButton:disabled { background: transparent; color: #8DB9DA; border-color: #4A9AD2; }
++QFrame[frameShape="4"] { color: #4A9AD2; }
++QCheckBox { spacing: 8px; }
++QCheckBox::indicator {
++  background: #082A4D; border: 1px solid #4A9AD2; border-radius: 5px; width: 16px; height: 16px;
++}
++QCheckBox::indicator:hover { border-color: #FFFFFF; }
++QCheckBox::indicator:checked { background: #5ADAFF; image: url("%1/achievements_check.png"); }
++QCheckBox::indicator:checked:disabled { background: #4A9AD2; }
++QComboBox {
++  background: #082A4D; color: #FFFFFF; border: 1px solid #4A9AD2; border-radius: 7px;
++  padding: 5px 8px;
++}
++QComboBox:disabled { color: #8DB9DA; }
++QComboBox::drop-down { border: none; width: 24px; }
++QComboBox::down-arrow { image: url("%1/achievements_arrow.png"); width: 14px; height: 14px; }
++QComboBox QAbstractItemView {
++  background: #114A7F; color: #FFFFFF; border: 1px solid #4A9AD2;
++  selection-background-color: #5ADAFF; selection-color: #06243D;
++}
++QLineEdit {
++  background: #082A4D; color: #FFFFFF; border: 1px solid #4A9AD2; border-radius: 7px; padding: 5px;
++}
++QProgressBar { background: #082A4D; border: none; border-radius: 8px; min-height: 16px; }
++QProgressBar::chunk {
++  background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0090FF, stop:1 #5ADAFF);
++  border-radius: 8px;
++}
++QSlider { min-height: 22px; background: transparent; }
++QSlider::groove:horizontal { background: #082A4D; height: 6px; border-radius: 3px; }
++QSlider::sub-page:horizontal { background: #5ADAFF; border-radius: 3px; }
++QSlider::sub-page:horizontal:disabled { background: #4A9AD2; }
++QSlider::handle:horizontal { background: #FFFFFF; width: 16px; margin: -5px 0; border-radius: 8px; }
++QScrollBar:vertical { background: transparent; width: 10px; }
++QScrollBar::handle:vertical { background: #DAEEFA; border-radius: 4px; min-height: 30px; margin: 1px; }
++QScrollBar::add-line, QScrollBar::sub-line { height: 0px; width: 0px; }
++QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
++)");
++  // Style sheets always use forward slashes.
++  QString directory = QtUtils::FromStdString(File::GetSysDirectory() + RESOURCES_DIR);
++  style.replace(QStringLiteral("%1"), directory.replace(QLatin1Char('\\'), QLatin1Char('/')));
++  if (!s_family.isEmpty())
++    style += QStringLiteral("QWidget { font-family: \"%1\"; }").arg(s_family);
++  return style;
++}
++
+ AchievementsWindow::AchievementsWindow(QWidget* parent) : QDialog(parent)
+ {
++  setStyleSheet(GetStyle());
+   setWindowTitle(tr("Achievements"));
+ 
+   CreateMainLayout();
+diff --git a/Source/Core/DolphinQt/CMakeLists.txt b/Source/Core/DolphinQt/CMakeLists.txt
+index 9d8a62f..27a5ac2 100644
+--- a/Source/Core/DolphinQt/CMakeLists.txt
++++ b/Source/Core/DolphinQt/CMakeLists.txt
+@@ -53,6 +53,8 @@ add_executable(dolphin-emu
+   Achievements/AchievementNotificationsWidget.h
+   Achievements/AchievementProgressWidget.cpp
+   Achievements/AchievementProgressWidget.h
++  Achievements/AchievementSampleWindow.cpp
++  Achievements/AchievementSampleWindow.h
+   Achievements/AchievementSettingsWidget.cpp
+   Achievements/AchievementSettingsWidget.h
+   Achievements/AchievementsWindow.cpp
+diff --git a/Source/Core/DolphinQt/HotkeyScheduler.cpp b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+index d6c5765..8b66881 100644
+--- a/Source/Core/DolphinQt/HotkeyScheduler.cpp
++++ b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+@@ -200,12 +200,24 @@ static void CloseQuickMenuAndResume(void (*before_resuming)(Core::System&) = nul
+   });
+ }
+ 
++#ifdef USE_RETRO_ACHIEVEMENTS
++// Without a game, and during NetPlay, the hotkey opens Dolphin's window instead.
++static bool AreAchievementsInQuickMenu(Core::System& system)
++{
++  const Core::State state = Core::GetState(system);
++  return (state == Core::State::Running || state == Core::State::Paused) &&
++         !NetPlay::IsNetPlayRunning();
++}
++#endif  // USE_RETRO_ACHIEVEMENTS
++
+ // Both of these open the menu, and close it again.
+-static bool IsQuickMenuHotkey(bool held)
++static bool IsQuickMenuHotkeyHeld(Core::System& system)
+ {
+-  bool is_pressed = IsHotkey(HK_QUICK_MENU, held);
++  bool is_pressed = IsHotkey(HK_QUICK_MENU, true);
+ #ifdef USE_RETRO_ACHIEVEMENTS
+-  is_pressed |= IsHotkey(HK_OPEN_ACHIEVEMENTS, held);
++  // Checking a hotkey uses up the press, so this must not happen if something else needs it.
++  if (AreAchievementsInQuickMenu(system))
++    is_pressed |= IsHotkey(HK_OPEN_ACHIEVEMENTS, true);
+ #endif  // USE_RETRO_ACHIEVEMENTS
+   return is_pressed;
+ }
+@@ -226,16 +238,13 @@ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+   bool toggled = IsHotkey(HK_QUICK_MENU) && was_released;
+   auto start_page = QuickMenu::StartPage::Main;
+ #ifdef USE_RETRO_ACHIEVEMENTS
+-  // Without a running game, and during NetPlay, this opens Dolphin's window instead.
+-  const Core::State game_state = Core::GetState(system);
+-  if ((game_state == Core::State::Running || game_state == Core::State::Paused) &&
+-      !NetPlay::IsNetPlayRunning() && IsHotkey(HK_OPEN_ACHIEVEMENTS) && was_released)
++  if (AreAchievementsInQuickMenu(system) && IsHotkey(HK_OPEN_ACHIEVEMENTS) && was_released)
+   {
+     toggled = true;
+     start_page = QuickMenu::StartPage::Achievements;
+   }
+ #endif  // USE_RETRO_ACHIEVEMENTS
+-  if (!accept_input || IsQuickMenuHotkey(true))
++  if (!accept_input || IsQuickMenuHotkeyHeld(system))
+     s_last_held = Clock::now();
+ 
+   const u32 held = accept_input ? QuickMenu::GetHeldButtons(system) : 0;
+@@ -273,7 +282,7 @@ bool HotkeyScheduler::HandleQuickMenu(Core::System& system, bool accept_input)
+   {
+     if (QuickMenu::IsGameInputBlocked())
+     {
+-      const bool still_held = IsQuickMenuHotkey(true) ||
++      const bool still_held = IsQuickMenuHotkeyHeld(system) ||
+                               (held & (QuickMenu::BUTTON_CONFIRM | QuickMenu::BUTTON_BACK)) != 0;
+       if (!still_held || Clock::now() >= s_unblock_time)
+         QuickMenu::SetGameInputBlocked(false);
+@@ -451,6 +460,18 @@ void HotkeyScheduler::Run()
+       if (HandleQuickMenu(system, has_focus))
+         continue;
+ 
++#ifdef USE_RETRO_ACHIEVEMENTS
++      // Without a game, there may be no game window that could have focus. The achievements can be
++      // opened anyway, so their hotkey also works in Dolphin's main window then.
++      if (!has_focus && m_is_main_window_focused && Core::IsUninitialized(system))
++      {
++        HotkeyManagerEmu::GetStatus(false);
++        if (IsHotkey(HK_OPEN_ACHIEVEMENTS))
++          emit OpenAchievements();
++        continue;
++      }
++#endif  // USE_RETRO_ACHIEVEMENTS
++
+       // Open
+       if (IsHotkey(HK_OPEN))
+         emit Open();
+diff --git a/Source/Core/DolphinQt/HotkeyScheduler.h b/Source/Core/DolphinQt/HotkeyScheduler.h
+index e7707d2..1f29a2a 100644
+--- a/Source/Core/DolphinQt/HotkeyScheduler.h
++++ b/Source/Core/DolphinQt/HotkeyScheduler.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <thread>
+ 
+ #include <QObject>
+@@ -25,6 +26,9 @@ public:
+ 
+   void Start();
+   void Stop();
++
++  void SetMainWindowFocused(bool focused) { m_is_main_window_focused = focused; }
++
+ signals:
+   void Open();
+   void EjectDisc();
+@@ -86,6 +90,7 @@ private:
+   void CheckGBAHotkeys();
+ 
+   Common::Flag m_stop_requested;
++  std::atomic<bool> m_is_main_window_focused = false;
+   std::thread m_thread;
+ 
+   InputProfile::ProfileCycler m_profile_cycler;
+diff --git a/Source/Core/DolphinQt/MainWindow.cpp b/Source/Core/DolphinQt/MainWindow.cpp
+index 82c4b83..969a675 100644
+--- a/Source/Core/DolphinQt/MainWindow.cpp
++++ b/Source/Core/DolphinQt/MainWindow.cpp
+@@ -669,6 +669,10 @@ void MainWindow::ConnectHotkeys()
+ #ifdef USE_RETRO_ACHIEVEMENTS
+   connect(m_hotkey_scheduler, &HotkeyScheduler::OpenAchievements, this,
+           &MainWindow::ShowAchievementsWindow, Qt::QueuedConnection);
++  connect(qApp, &QGuiApplication::focusWindowChanged, m_hotkey_scheduler,
++          [this](const QWindow* window) {
++            m_hotkey_scheduler->SetMainWindowFocused(window && window == windowHandle());
++          });
+ #endif  // USE_RETRO_ACHIEVEMENTS
+ 
+   connect(m_hotkey_scheduler, &HotkeyScheduler::Step, m_code_widget, &CodeWidget::Step);
+diff --git a/Source/Core/VideoCommon/AchievementCanvas.h b/Source/Core/VideoCommon/AchievementCanvas.h
+index 188e67f..8e59e73 100644
+--- a/Source/Core/VideoCommon/AchievementCanvas.h
++++ b/Source/Core/VideoCommon/AchievementCanvas.h
+@@ -12,6 +12,7 @@
+ #include <numbers>
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ #include <imgui.h>
+@@ -61,6 +62,31 @@ inline float EaseOut(float t)
+   return 1.0f - rest * rest * rest;
+ }
+ 
++// Used while there is no graphics backend. See AchievementSample.
++class PictureTexture final : public AbstractTexture
++{
++public:
++  PictureTexture(const TextureConfig& config, std::vector<u8> pixels)
++      : AbstractTexture(config), m_pixels(std::move(pixels))
++  {
++  }
++
++  const u8* GetPixels() const { return m_pixels.data(); }
++
++  void CopyRectangleFromTexture(const AbstractTexture*, const MathUtil::Rectangle<int>&, u32, u32,
++                                const MathUtil::Rectangle<int>&, u32, u32) override
++  {
++  }
++  void ResolveFromTexture(const AbstractTexture*, const MathUtil::Rectangle<int>&, u32,
++                          u32) override
++  {
++  }
++  void Load(u32, u32, u32, u32, const u8*, size_t, u32) override {}
++
++private:
++  std::vector<u8> m_pixels;
++};
++
+ inline std::unique_ptr<AbstractTexture> CreateTexture(const Picture& picture)
+ {
+   if (picture.width == 0 || picture.height == 0 ||
+@@ -70,6 +96,8 @@ inline std::unique_ptr<AbstractTexture> CreateTexture(const Picture& picture)
+   }
+   const TextureConfig config(picture.width, picture.height, 1, 1, 1, AbstractTextureFormat::RGBA8,
+                              0, AbstractTextureType::Texture_2DArray);
++  if (!g_gfx)
++    return std::make_unique<PictureTexture>(config, picture.data);
+   auto texture = g_gfx->CreateTexture(config, "Achievement badge");
+   if (texture)
+   {
+diff --git a/Source/Core/VideoCommon/AchievementOverlay.cpp b/Source/Core/VideoCommon/AchievementOverlay.cpp
+index 0c206d2..451cf7a 100644
+--- a/Source/Core/VideoCommon/AchievementOverlay.cpp
++++ b/Source/Core/VideoCommon/AchievementOverlay.cpp
+@@ -162,7 +162,27 @@ void AddPopup(Popup popup)
+     return;
+   }
+   std::lock_guard lock(s_mutex);
+-  s_popups.push_back(std::move(popup));
++  const auto* const note = std::get_if<Note>(&popup);
++  const auto is_replaced = [&](const Popup& other) {
++    const auto* const other_note = std::get_if<Note>(&other);
++    return other_note && other_note->is_leaderboard && note && note->is_leaderboard;
++  };
++  if (!s_popups.empty())
++  {
++    // Messages must not hold up what was earned. The one that is shown fades out.
++    Popup& shown = s_popups.front();
++    if (is_replaced(shown) || (!note && std::holds_alternative<Note>(shown)))
++      s_popup_closing = true;
++    s_popups.erase(std::remove_if(s_popups.begin() + 1, s_popups.end(), is_replaced),
++                   s_popups.end());
++  }
++  auto position = s_popups.end();
++  if (!note && !s_popups.empty())
++  {
++    position = std::find_if(s_popups.begin() + 1, s_popups.end(),
++                            [](const Popup& x) { return std::holds_alternative<Note>(x); });
++  }
++  s_popups.insert(position, std::move(popup));
+ }
+ 
+ void ResetPopup()
+@@ -599,7 +619,7 @@ void DrawPopup(ImDrawList* draw_list, float delta)
+   else if (const auto* const note = std::get_if<Note>(&popup))
+   {
+     DrawSmallPopup(draw_list,
+-                   {.label = "RetroAchievements",
++                   {.label = note->label,
+                     .title = note->title,
+                     .description = note->text,
+                     .has_badge = note->badge.width != 0,
+@@ -831,6 +851,34 @@ float DrawTrackers(ImDrawList* draw_list, float delta)
+   transform.Fade(s_progress_hiding ? 1.0f - s_progress_time / TRACKER_FADE_TIME : 1.0f);
+   return min.y;
+ }
++
++// The current time or score of each attempt, above everything else in the corner
++void DrawLeaderboards(ImDrawList* draw_list, float bottom)
++{
++  constexpr float TEXT_SIZE = 13.0f;
++  constexpr float HEIGHT = 24.0f;
++
++  const ImVec2 screen = ImGui::GetIO().DisplaySize;
++  const float size = std::clamp(Config::Get(Config::RA_TRACKER_SIZE), 25, 400) / 100.0f;
++  const Canvas canvas(draw_list, std::min(screen.y, screen.x * 0.75f) / 340.0f * size);
++  const float opacity = std::clamp(Config::Get(Config::RA_UNLOCK_POPUP_OPACITY), 0, 100) / 100.0f;
++  const u32 accent = Config::Get(Config::RA_UNLOCK_POPUP_COLOR);
++  const float right = screen.x - std::round(screen.y * 0.014f);
++  bottom = std::min(bottom, screen.y - std::round(screen.y * 0.014f) + canvas.Px(4.0f));
++
++  for (const std::string& value : AchievementManager::GetInstance().GetActiveLeaderboards())
++  {
++    const float text_width = canvas.TextWidth(canvas.TitleFont(), TEXT_SIZE, value);
++    const ImVec2 panel_size{text_width + canvas.Px(20.0f), canvas.Px(HEIGHT)};
++    bottom -= canvas.Px(4.0f);
++    const ImVec2 min{right - panel_size.x, bottom - panel_size.y};
++    canvas.Panel(min, panel_size, accent, opacity, 1.5f, 9.0f);
++    canvas.Text(canvas.TitleFont(), TEXT_SIZE, min.x + canvas.Px(10.0f),
++                min.y + std::round((panel_size.y - canvas.LineHeight(TEXT_SIZE)) / 2.0f),
++                Color(TEXT), value);
++    bottom = min.y;
++  }
++}
+ }  // namespace
+ 
+ void ShowUnlock(Unlock unlock)
+@@ -958,7 +1006,7 @@ void LoadFonts(const std::string& fallback_font)
+   g_text_font = load("Inter-Medium.ttf");
+ }
+ 
+-float Draw()
++void Draw()
+ {
+   // A long time without a frame, such as while the game is paused, doesn't count.
+   const float delta = std::min(ImGui::GetIO().DeltaTime, 0.1f);
+@@ -970,14 +1018,13 @@ float Draw()
+   std::lock_guard manager_lock(AchievementManager::GetInstance().GetLock());
+   std::lock_guard lock(s_mutex);
+   UpdateTrackers(delta);
+-  const float top = DrawTrackers(draw_list, delta);
++  DrawLeaderboards(draw_list, DrawTrackers(draw_list, delta));
+   DrawPopup(draw_list, delta);
+   if (s_popups.empty() && !s_progress &&
+       std::ranges::none_of(s_trackers, [](const Tracker& x) { return x.id == PREVIEW_TRACKER_ID; }))
+   {
+     s_is_previewing = false;
+   }
+-  return top;
+ }
+ 
+ void Release()
+diff --git a/Source/Core/VideoCommon/AchievementOverlay.h b/Source/Core/VideoCommon/AchievementOverlay.h
+index ba087de..34512c1 100644
+--- a/Source/Core/VideoCommon/AchievementOverlay.h
++++ b/Source/Core/VideoCommon/AchievementOverlay.h
+@@ -55,11 +55,14 @@ struct SetComplete
+ // Something that has to be said, such as how many achievements of a game are unlocked
+ struct Note
+ {
++  std::string label = "RetroAchievements";
+   std::string title;
+   std::string text;
+   float seconds = 3.5f;
+   // Shown even if these messages are turned off
+   bool is_important = false;
++  // Only the newest one of these is shown.
++  bool is_leaderboard = false;
+   Picture badge;
+ };
+ 
+@@ -92,12 +95,11 @@ bool IsPreviewing();
+ bool CanCloseSetComplete();
+ void CloseSetComplete();
+ 
+-// The following are called from the video thread.
++// The following are called from the video thread, or from AchievementSample while there is none.
+ 
+ // Has to be called after the main font was added, and before the first frame.
+ void LoadFonts(const std::string& fallback_font);
+-// Draws everything and returns the top of the area that is used in the bottom right corner.
+-float Draw();
++void Draw();
+ // Has to be called before the graphics backend shuts down.
+ void Release();
+ }  // namespace AchievementOverlay
+diff --git a/Source/Core/VideoCommon/AchievementSample.cpp b/Source/Core/VideoCommon/AchievementSample.cpp
+new file mode 100644
+index 0000000..b558433
+--- /dev/null
++++ b/Source/Core/VideoCommon/AchievementSample.cpp
+@@ -0,0 +1,303 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#ifdef USE_RETRO_ACHIEVEMENTS
++
++#include "VideoCommon/AchievementSample.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <future>
++#include <span>
++#include <string>
++#include <thread>
++#include <utility>
++
++#include <imgui.h>
++
++#include "Common/CommonPaths.h"
++#include "Common/FileUtil.h"
++
++#include "VideoCommon/AchievementCanvas.h"
++#include "VideoCommon/AchievementOverlay.h"
++
++namespace
++{
++struct Texture
++{
++  const u8* pixels = nullptr;
++  int width = 0;
++  int height = 0;
++  bool is_smooth = false;
++};
++
++// Red, green, blue and alpha from 0 to 255
++using Color = std::array<float, 4>;
++
++struct Attributes
++{
++  Color color{};
++  float u = 0.0f;
++  float v = 0.0f;
++};
++
++Attributes GetAttributes(const ImDrawVert& vertex)
++{
++  Attributes result{.u = vertex.uv.x, .v = vertex.uv.y};
++  for (int i = 0; i < 4; ++i)
++    result.color[i] = static_cast<float>((vertex.col >> (i * 8)) & 0xFF);
++  return result;
++}
++
++// a + b * factor
++Attributes MultiplyAdd(const Attributes& a, const Attributes& b, float factor)
++{
++  Attributes result{.u = a.u + b.u * factor, .v = a.v + b.v * factor};
++  for (int i = 0; i < 4; ++i)
++    result.color[i] = a.color[i] + b.color[i] * factor;
++  return result;
++}
++
++Color GetTexel(const Texture& texture, int x, int y)
++{
++  const u8* const texel =
++      texture.pixels + (static_cast<size_t>(std::clamp(y, 0, texture.height - 1)) * texture.width +
++                        std::clamp(x, 0, texture.width - 1)) *
++                           4;
++  return {static_cast<float>(texel[0]), static_cast<float>(texel[1]), static_cast<float>(texel[2]),
++          static_cast<float>(texel[3])};
++}
++
++Color Sample(const Texture& texture, float u, float v)
++{
++  const float x = u * texture.width;
++  const float y = v * texture.height;
++  if (!texture.is_smooth)
++    return GetTexel(texture, static_cast<int>(x), static_cast<int>(y));
++
++  const float left = std::floor(x - 0.5f);
++  const float top = std::floor(y - 0.5f);
++  const float x_part = x - 0.5f - left;
++  const float y_part = y - 0.5f - top;
++  Color result{};
++  for (int i = 0; i < 4; ++i)
++  {
++    const int column = i % 2;
++    const int row = i / 2;
++    const Color texel =
++        GetTexel(texture, static_cast<int>(left) + column, static_cast<int>(top) + row);
++    const float weight = (column ? x_part : 1.0f - x_part) * (row ? y_part : 1.0f - y_part);
++    for (int j = 0; j < 4; ++j)
++      result[j] += texel[j] * weight;
++  }
++  return result;
++}
++
++void Blend(u32* pixel, const Color& color)
++{
++  const u32 alpha = static_cast<u32>(std::clamp(color[3], 0.0f, 255.0f) + 0.5f);
++  if (alpha == 0)
++    return;
++  const u32 rest = 255 - alpha;
++  const auto mix = [&](float value, int shift) {
++    const u32 source = static_cast<u32>(std::clamp(value, 0.0f, 255.0f) + 0.5f) * alpha;
++    return ((source + ((*pixel >> shift) & 0xFF) * rest + 127) / 255) << shift;
++  };
++  const u32 new_alpha = alpha + (((*pixel >> 24) * rest + 127) / 255);
++  *pixel = (new_alpha << 24) | mix(color[0], 16) | mix(color[1], 8) | mix(color[2], 0);
++}
++
++// A part of the picture that has the full width
++struct Band
++{
++  std::span<u32> pixels;
++  int width;
++  int top;
++  int bottom;
++};
++
++void DrawTriangle(const Band& band, std::array<const ImDrawVert*, 3> vertices, const ImVec4& clip,
++                  const Texture& texture)
++{
++  std::ranges::sort(vertices, {}, [](const ImDrawVert* x) { return x->pos.y; });
++  const auto& [a, b, c] = vertices;
++
++  // How much everything changes per pixel
++  const float ab_x = b->pos.x - a->pos.x;
++  const float ab_y = b->pos.y - a->pos.y;
++  const float ac_x = c->pos.x - a->pos.x;
++  const float ac_y = c->pos.y - a->pos.y;
++  const float area = ab_x * ac_y - ac_x * ab_y;
++  if (std::abs(area) < 1e-6f)
++    return;
++  const Attributes origin = GetAttributes(*a);
++  const Attributes ab = MultiplyAdd(GetAttributes(*b), origin, -1.0f);
++  const Attributes ac = MultiplyAdd(GetAttributes(*c), origin, -1.0f);
++  const Attributes x_step = MultiplyAdd(MultiplyAdd({}, ab, ac_y / area), ac, -ab_y / area);
++  const Attributes y_step = MultiplyAdd(MultiplyAdd({}, ac, ab_x / area), ab, -ac_x / area);
++
++  const bool is_textured =
++      a->uv.x != b->uv.x || a->uv.y != b->uv.y || a->uv.x != c->uv.x || a->uv.y != c->uv.y;
++  const bool is_plain = !is_textured && a->col == b->col && a->col == c->col;
++
++  // The center of a pixel decides, so neighboring triangles never draw the same one.
++  const auto get_edge = [](const ImDrawVert& upper, const ImDrawVert& lower, float y) {
++    const float part = (y - upper.pos.y) / (lower.pos.y - upper.pos.y);
++    return upper.pos.x + (lower.pos.x - upper.pos.x) * part;
++  };
++  const auto get_first = [](float value) { return static_cast<int>(std::ceil(value - 0.5f)); };
++
++  const int first_y = std::max({get_first(a->pos.y), band.top, static_cast<int>(clip.y)});
++  const int last_y = std::min({get_first(c->pos.y), band.bottom, static_cast<int>(clip.w)});
++  for (int y = first_y; y < last_y; ++y)
++  {
++    const float center = y + 0.5f;
++    const float long_edge = get_edge(*a, *c, center);
++    const float short_edge =
++        center < b->pos.y ? get_edge(*a, *b, center) : get_edge(*b, *c, center);
++    const auto [left, right] = std::minmax(long_edge, short_edge);
++    const int first_x = std::max({get_first(left), 0, static_cast<int>(clip.x)});
++    const int last_x = std::min({get_first(right), band.width, static_cast<int>(clip.z)});
++    u32* const row = band.pixels.data() + static_cast<size_t>(y) * band.width;
++    if (is_plain)
++    {
++      for (int x = first_x; x < last_x; ++x)
++        Blend(row + x, origin.color);
++      continue;
++    }
++
++    const Attributes row_start = MultiplyAdd(origin, y_step, center - a->pos.y);
++    for (int x = first_x; x < last_x; ++x)
++    {
++      const Attributes values = MultiplyAdd(row_start, x_step, x + 0.5f - a->pos.x);
++      Color color = values.color;
++      if (is_textured && texture.pixels)
++      {
++        const Color texel = Sample(texture, values.u, values.v);
++        for (int i = 0; i < 4; ++i)
++          color[i] *= texel[i] / 255.0f;
++      }
++      Blend(row + x, color);
++    }
++  }
++}
++
++void DrawBand(const Band& band, const ImDrawData& draw_data)
++{
++  const auto get_texture = [&](ImTextureID id) -> Texture {
++    for (const ImTextureData* const data : *draw_data.Textures)
++    {
++      if (data->TexID == id)
++        return {.pixels = data->Pixels, .width = data->Width, .height = data->Height};
++    }
++    const auto* const picture = reinterpret_cast<const AchievementOverlay::PictureTexture*>(id);
++    return {.pixels = picture->GetPixels(),
++            .width = static_cast<int>(picture->GetWidth()),
++            .height = static_cast<int>(picture->GetHeight()),
++            .is_smooth = true};
++  };
++
++  for (const ImDrawList* const list : draw_data.CmdLists)
++  {
++    for (const ImDrawCmd& command : list->CmdBuffer)
++    {
++      // These only set the state of a graphics backend.
++      if (command.UserCallback || command.ElemCount == 0)
++        continue;
++      const Texture texture = get_texture(command.GetTexID());
++      const ImDrawVert* const vertices = list->VtxBuffer.Data + command.VtxOffset;
++      const ImDrawIdx* const indices = list->IdxBuffer.Data + command.IdxOffset;
++      for (u32 i = 0; i + 2 < command.ElemCount; i += 3)
++      {
++        DrawTriangle(band,
++                     {&vertices[indices[i]], &vertices[indices[i + 1]], &vertices[indices[i + 2]]},
++                     command.ClipRect, texture);
++      }
++    }
++  }
++}
++}  // namespace
++
++AchievementSample::AchievementSample()
++{
++  m_context = ImGui::CreateContext();
++  ImGui::SetCurrentContext(m_context);
++  ImGuiIO& io = ImGui::GetIO();
++  io.IniFilename = nullptr;
++  io.LogFilename = nullptr;
++  io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_RendererHasVtxOffset;
++
++  const std::string font =
++      File::GetSysDirectory() + DIR_SEP + RESOURCES_DIR + DIR_SEP + "OSD_Font.ttf";
++  const bool has_font = File::Exists(font);
++  if (has_font)
++    io.Fonts->AddFontFromFileTTF(font.c_str());
++  else
++    io.Fonts->AddFontDefault();
++  AchievementOverlay::LoadFonts(has_font ? font : "");
++  m_title_font = std::exchange(AchievementOverlay::g_title_font, nullptr);
++  m_text_font = std::exchange(AchievementOverlay::g_text_font, nullptr);
++  // A game that starts has its own.
++  ImGui::SetCurrentContext(nullptr);
++}
++
++AchievementSample::~AchievementSample()
++{
++  ImGui::DestroyContext(m_context);
++}
++
++bool AchievementSample::Draw(u32 width, u32 height, float seconds, std::vector<u32>* pixels)
++{
++  ImGui::SetCurrentContext(m_context);
++  ImGuiIO& io = ImGui::GetIO();
++  io.DisplaySize = ImVec2(static_cast<float>(width), static_cast<float>(height));
++  io.DeltaTime = std::max(seconds, 0.0001f);
++  AchievementOverlay::g_title_font = m_title_font;
++  AchievementOverlay::g_text_font = m_text_font;
++
++  ImGui::NewFrame();
++  AchievementOverlay::Draw();
++  ImGui::Render();
++  const ImDrawData* const draw_data = ImGui::GetDrawData();
++  for (ImTextureData* const texture : *draw_data->Textures)
++  {
++    if (texture->Status == ImTextureStatus_WantCreate ||
++        texture->Status == ImTextureStatus_WantUpdates)
++    {
++      // The pixels are read from where they are.
++      texture->SetTexID(reinterpret_cast<ImTextureID>(texture));
++      texture->SetStatus(ImTextureStatus_OK);
++    }
++    else if (texture->Status == ImTextureStatus_WantDestroy && texture->UnusedFrames > 0)
++    {
++      texture->SetTexID(ImTextureID_Invalid);
++      texture->SetStatus(ImTextureStatus_Destroyed);
++    }
++  }
++
++  pixels->assign(static_cast<size_t>(width) * height, 0);
++  const u32 count = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
++  std::vector<std::future<void>> bands;
++  for (u32 i = 0; i < count; ++i)
++  {
++    const Band band{.pixels = *pixels,
++                    .width = static_cast<int>(width),
++                    .top = static_cast<int>(height * i / count),
++                    .bottom = static_cast<int>(height * (i + 1) / count)};
++    bands.push_back(
++        std::async(std::launch::async, [band, draw_data] { DrawBand(band, *draw_data); }));
++  }
++  for (auto& band : bands)
++    band.wait();
++
++  const bool is_previewing = AchievementOverlay::IsPreviewing();
++  if (!is_previewing)
++    AchievementOverlay::Release();
++  AchievementOverlay::g_title_font = nullptr;
++  AchievementOverlay::g_text_font = nullptr;
++  ImGui::SetCurrentContext(nullptr);
++  return is_previewing;
++}
++
++#endif  // USE_RETRO_ACHIEVEMENTS
+diff --git a/Source/Core/VideoCommon/AchievementSample.h b/Source/Core/VideoCommon/AchievementSample.h
+new file mode 100644
+index 0000000..e90a7a3
+--- /dev/null
++++ b/Source/Core/VideoCommon/AchievementSample.h
+@@ -0,0 +1,34 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#ifdef USE_RETRO_ACHIEVEMENTS
++
++#include <vector>
++
++#include "Common/CommonTypes.h"
++
++struct ImFont;
++struct ImGuiContext;
++
++// Draws the popups and trackers without a game, and so without a graphics backend.
++class AchievementSample
++{
++public:
++  AchievementSample();
++  ~AchievementSample();
++  AchievementSample(const AchievementSample&) = delete;
++  AchievementSample& operator=(const AchievementSample&) = delete;
++
++  // Only one thread may use this, and only while no game is running, starting or stopping.
++  // The pixels are BGRA with premultiplied alpha. Returns false once there is nothing left to show.
++  bool Draw(u32 width, u32 height, float seconds, std::vector<u32>* pixels);
++
++private:
++  ImGuiContext* m_context = nullptr;
++  ImFont* m_title_font = nullptr;
++  ImFont* m_text_font = nullptr;
++};
++
++#endif  // USE_RETRO_ACHIEVEMENTS
+diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
+index 64d4f35..e2b3622 100644
+--- a/Source/Core/VideoCommon/CMakeLists.txt
++++ b/Source/Core/VideoCommon/CMakeLists.txt
+@@ -13,6 +13,8 @@ add_library(videocommon
+   AchievementList.h
+   AchievementOverlay.cpp
+   AchievementOverlay.h
++  AchievementSample.cpp
++  AchievementSample.h
+   Assets/AssetListener.h
+   Assets/CustomAsset.cpp
+   Assets/CustomAsset.h
+diff --git a/Source/Core/VideoCommon/OnScreenUI.cpp b/Source/Core/VideoCommon/OnScreenUI.cpp
+index 6e9f88f..e2abd3a 100644
+--- a/Source/Core/VideoCommon/OnScreenUI.cpp
++++ b/Source/Core/VideoCommon/OnScreenUI.cpp
+@@ -9,8 +9,6 @@
+ #include "Common/Profiler.h"
+ #include "Common/Timer.h"
+ 
+-#include "Core/AchievementManager.h"
+-#include "Core/Config/AchievementSettings.h"
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Config/NetplaySettings.h"
+@@ -353,30 +351,7 @@ void OnScreenUI::DrawAchievements()
+ {
+ #ifdef USE_RETRO_ACHIEVEMENTS
+   // This has its own settings, so it doesn't depend on whether other messages are shown.
+-  const float leaderboard_y = AchievementOverlay::Draw();
+-
+-  if (!Config::Get(Config::MAIN_OSD_MESSAGES))
+-    return;
+-
+-  auto& instance = AchievementManager::GetInstance();
+-  std::lock_guard lg{instance.GetLock()};
+-  const auto& leaderboard_progress = instance.GetActiveLeaderboards();
+-  if (Config::Get(Config::RA_LEADERBOARD_TRACKER_ENABLED) && !leaderboard_progress.empty())
+-  {
+-    ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x, leaderboard_y), 0,
+-                            ImVec2(1.0, 1.0));
+-    ImGui::SetNextWindowSize(ImVec2(0.0f, 0.0f));
+-    if (ImGui::Begin("Leaderboards", nullptr,
+-                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoInputs |
+-                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+-                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav |
+-                         ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing))
+-    {
+-      for (const auto& value : leaderboard_progress)
+-        ImGui::TextUnformatted(value.c_str());
+-    }
+-    ImGui::End();
+-  }
++  AchievementOverlay::Draw();
+ #endif  // USE_RETRO_ACHIEVEMENTS
+ }
+ 
+-- 
+2.43.0
+
