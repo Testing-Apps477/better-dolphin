@@ -20,6 +20,8 @@ In *Graphics > Enhancements*, under **Scene Effects**, turn on the effects that 
 
 If the colors of a game are too strong or too bright, lower **Color Intensity** or **Brightness** under **Picture** on the same page, or in *Graphics* in the quick menu, where they only change that game. 100 % is the normal look. They change the whole picture, including menus and text, but not screenshots.
 
+At a high internal resolution, the glow and blur of *Super Mario Galaxy* 1 and 2 would show shifted copies of the picture, so these are smoothed. Other games can use this too, with `EFBNativeBlur = True` under `[Video_Hacks]` in the settings file of the game.
+
 ### Hotkeys
 
 **Hotkeys:** every controller has its own hotkeys, and they all work without switching. In *Options > Hotkey Settings*, select a controller under *Device* to see or change them, or use *Hotkeys for This Device* in the window of a controller. The hotkeys of a controller only work while you hold its **Hold to Enable** button, if one is set. A hotkey that is itself a combination, such as L3 + R3, works without it. The game ignores that controller in the meantime. *Default* gives a gamepad this layout, with Back (Select) as the button to hold:

@@ -1,0 +1,440 @@
+From 8d3a6a30d5d79cbc5a5a12d91b141f73f18065cc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 03:29:23 +0000
+Subject: [PATCH] VideoCommon: Smooth the glow of Super Mario Galaxy at high
+ resolutions
+
+Also apply the scene effects before small copies of the scene that are
+restored later.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPruPu2qHKVnQtM1Ku4
+---
+ Data/Sys/GameSettings/RMG.ini                 |  2 +
+ Data/Sys/GameSettings/SB4.ini                 |  2 +
+ Source/Core/Core/Config/GraphicsSettings.cpp  |  1 +
+ Source/Core/Core/Config/GraphicsSettings.h    |  1 +
+ Source/Core/VideoBackends/Null/TextureCache.h |  4 +-
+ .../VideoBackends/Software/TextureCache.h     |  4 +-
+ Source/Core/VideoCommon/SceneEffects.cpp      | 22 +++++++++
+ Source/Core/VideoCommon/SceneEffects.h        |  6 +++
+ Source/Core/VideoCommon/TextureCacheBase.cpp  | 49 ++++++++++++++-----
+ Source/Core/VideoCommon/TextureCacheBase.h    | 12 ++++-
+ .../VideoCommon/TextureConverterShaderGen.cpp | 27 ++++++++--
+ .../VideoCommon/TextureConverterShaderGen.h   |  7 +--
+ Source/Core/VideoCommon/VertexManagerBase.cpp |  7 +++
+ Source/Core/VideoCommon/VideoConfig.cpp       |  1 +
+ Source/Core/VideoCommon/VideoConfig.h         |  1 +
+ 15 files changed, 120 insertions(+), 26 deletions(-)
+
+diff --git a/Data/Sys/GameSettings/RMG.ini b/Data/Sys/GameSettings/RMG.ini
+index 34ff3120ca..61d15e1fed 100644
+--- a/Data/Sys/GameSettings/RMG.ini
++++ b/Data/Sys/GameSettings/RMG.ini
+@@ -12,6 +12,8 @@
+ [Video_Hacks]
+ EFBAccessEnable = True
+ EFBAccessDeferInvalidation = True
++# The glow and blur are made of shifted pictures, which are visible at high resolutions.
++EFBNativeBlur = True
+ 
+ [Video_Enhancements]
+ ArbitraryMipmapDetection = True
+diff --git a/Data/Sys/GameSettings/SB4.ini b/Data/Sys/GameSettings/SB4.ini
+index 0305e9c610..6f0fe297cf 100644
+--- a/Data/Sys/GameSettings/SB4.ini
++++ b/Data/Sys/GameSettings/SB4.ini
+@@ -11,6 +11,8 @@
+ [Video_Hacks]
+ EFBAccessEnable = True
+ EFBAccessDeferInvalidation = True
++# The glow and blur are made of shifted pictures, which are visible at high resolutions.
++EFBNativeBlur = True
+ 
+ [Video_Enhancements]
+ ArbitraryMipmapDetection = True
+diff --git a/Source/Core/Core/Config/GraphicsSettings.cpp b/Source/Core/Core/Config/GraphicsSettings.cpp
+index 5b743428ea..5c3a0e8c39 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.cpp
++++ b/Source/Core/Core/Config/GraphicsSettings.cpp
+@@ -234,6 +234,7 @@ const Info<bool> GFX_HACK_CAP_IMMEDIATE_XFB{{System::GFX, "Hacks", "CapImmediate
+ const Info<bool> GFX_HACK_SKIP_DUPLICATE_XFBS{{System::GFX, "Hacks", "SkipDuplicateXFBs"}, true};
+ const Info<bool> GFX_HACK_EARLY_XFB_OUTPUT{{System::GFX, "Hacks", "EarlyXFBOutput"}, true};
+ const Info<bool> GFX_HACK_COPY_EFB_SCALED{{System::GFX, "Hacks", "EFBScaledCopy"}, true};
++const Info<bool> GFX_HACK_EFB_NATIVE_BLUR{{System::GFX, "Hacks", "EFBNativeBlur"}, false};
+ const Info<bool> GFX_HACK_EFB_EMULATE_FORMAT_CHANGES{
+     {System::GFX, "Hacks", "EFBEmulateFormatChanges"}, false};
+ const Info<bool> GFX_HACK_VERTEX_ROUNDING{{System::GFX, "Hacks", "VertexRounding"}, false};
+diff --git a/Source/Core/Core/Config/GraphicsSettings.h b/Source/Core/Core/Config/GraphicsSettings.h
+index db08d554e6..974475dc46 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.h
++++ b/Source/Core/Core/Config/GraphicsSettings.h
+@@ -206,6 +206,7 @@ extern const Info<bool> GFX_HACK_CAP_IMMEDIATE_XFB;
+ extern const Info<bool> GFX_HACK_SKIP_DUPLICATE_XFBS;
+ extern const Info<bool> GFX_HACK_EARLY_XFB_OUTPUT;
+ extern const Info<bool> GFX_HACK_COPY_EFB_SCALED;
++extern const Info<bool> GFX_HACK_EFB_NATIVE_BLUR;
+ extern const Info<bool> GFX_HACK_EFB_EMULATE_FORMAT_CHANGES;
+ extern const Info<bool> GFX_HACK_VERTEX_ROUNDING;
+ extern const Info<bool> GFX_HACK_VI_SKIP;
+diff --git a/Source/Core/VideoBackends/Null/TextureCache.h b/Source/Core/VideoBackends/Null/TextureCache.h
+index f0137619de..6c75fbaa57 100644
+--- a/Source/Core/VideoBackends/Null/TextureCache.h
++++ b/Source/Core/VideoBackends/Null/TextureCache.h
+@@ -20,8 +20,8 @@ protected:
+ 
+   void CopyEFBToCacheEntry(RcTcacheEntry& entry, bool is_depth_copy,
+                            const MathUtil::Rectangle<int>& src_rect, bool scale_by_half,
+-                           bool linear_filter, EFBCopyFormat dst_format, bool is_intensity,
+-                           float gamma, bool clamp_top, bool clamp_bottom,
++                           bool linear_filter, bool average_samples, EFBCopyFormat dst_format,
++                           bool is_intensity, float gamma, bool clamp_top, bool clamp_bottom,
+                            const std::array<u32, 3>& filter_coefficients) override
+   {
+   }
+diff --git a/Source/Core/VideoBackends/Software/TextureCache.h b/Source/Core/VideoBackends/Software/TextureCache.h
+index 80c84b8a88..3f1608c5e0 100644
+--- a/Source/Core/VideoBackends/Software/TextureCache.h
++++ b/Source/Core/VideoBackends/Software/TextureCache.h
+@@ -21,8 +21,8 @@ protected:
+   }
+   void CopyEFBToCacheEntry(RcTcacheEntry& entry, bool is_depth_copy,
+                            const MathUtil::Rectangle<int>& src_rect, bool scale_by_half,
+-                           bool linear_filter, EFBCopyFormat dst_format, bool is_intensity,
+-                           float gamma, bool clamp_top, bool clamp_bottom,
++                           bool linear_filter, bool average_samples, EFBCopyFormat dst_format,
++                           bool is_intensity, float gamma, bool clamp_top, bool clamp_bottom,
+                            const std::array<u32, 3>& filter_coefficients) override
+   {
+     // TODO: If we ever want to "fake" vram textures, we would need to implement this
+diff --git a/Source/Core/VideoCommon/SceneEffects.cpp b/Source/Core/VideoCommon/SceneEffects.cpp
+index 5a649b8fe1..af9837a779 100644
+--- a/Source/Core/VideoCommon/SceneEffects.cpp
++++ b/Source/Core/VideoCommon/SceneEffects.cpp
+@@ -350,6 +350,10 @@ void SceneEffects::Interrupt(Interruption type)
+   if (m_interruption == Interruption::None)
+   {
+     ++m_interruption_count;
++    if (!m_ends_with_small_copy)
++      m_small_copies.back() = 0;
++    m_small_copies.push_back(0);
++    m_ends_with_small_copy = false;
+     if (!m_applied && m_interruption_count == m_expected_interruption &&
+         g_ActiveConfig.iSceneEffectsTrigger == static_cast<int>(Trigger::BeforeOverlay))
+     {
+@@ -389,6 +393,7 @@ void SceneEffects::OnDraw()
+ 
+     m_has_scene = true;
+     m_interruption = Interruption::None;
++    m_ends_with_small_copy = false;
+     m_projection = xfmem.projection.rawProjection;
+     m_viewport = viewport;
+   }
+@@ -433,7 +438,12 @@ void SceneEffects::OnEFBCopy(const MathUtil::Rectangle<int>& source, u32 address
+         m_expected_interruption = m_interruption_count;
+       else  // The scene is the last thing in the frame, so this is one that doesn't exist
+         m_expected_interruption = m_interruption_count + 1;
++      m_expected_small_copies = m_expected_interruption <= m_interruption_count ?
++                                    m_small_copies[m_expected_interruption - 1] :
++                                    0;
+     }
++    m_small_copies.assign(1, 0);
++    m_ends_with_small_copy = false;
+     m_applied = false;
+     m_has_scene = false;
+     m_interruption = Interruption::None;
+@@ -451,6 +461,18 @@ void SceneEffects::OnEFBCopy(const MathUtil::Rectangle<int>& source, u32 address
+     if (!copy.half_scale)
+       m_screen_copies.push_back({address, m_interruption_count});
+   }
++  else if (m_has_scene && !covers_screen && !copy.clear && m_interruption == Interruption::None &&
++           bpmem.zcontrol.pixel_format != PixelFormat::Z24)
++  {
++    m_ends_with_small_copy = true;
++    ++m_small_copies.back();
++    if (!m_applied && m_interruption_count + 1 == m_expected_interruption &&
++        m_small_copies.back() == m_expected_small_copies &&
++        g_ActiveConfig.iSceneEffectsTrigger == static_cast<int>(Trigger::BeforeOverlay))
++    {
++      Apply();
++    }
++  }
+ 
+   // Skyward Sword asks for a clear with every copy, but turns off writing to the EFB
+   if (copy.clear && bpmem.blendmode.color_update && bpmem.zmode.update_enable && covers_screen &&
+diff --git a/Source/Core/VideoCommon/SceneEffects.h b/Source/Core/VideoCommon/SceneEffects.h
+index 07360a11f7..02bd41080d 100644
+--- a/Source/Core/VideoCommon/SceneEffects.h
++++ b/Source/Core/VideoCommon/SceneEffects.h
+@@ -121,6 +121,12 @@ private:
+   };
+   std::vector<ScreenCopy> m_screen_copies;
+   u32 m_restored_interruption = 0;
++  // Some games first save a part of the scene that they draw over and restore later. These are how
++  // many small copies there were since the last interruption, for each interruption.
++  std::vector<u32> m_small_copies{0};
++  // How many there are before the end of the scene, 0 if it doesn't end with one
++  u32 m_expected_small_copies = 0;
++  bool m_ends_with_small_copy = false;
+ 
+   Projection::Raw m_projection{};
+   Viewport m_viewport{};
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.cpp b/Source/Core/VideoCommon/TextureCacheBase.cpp
+index 4a17691e22..78dc4760fd 100644
+--- a/Source/Core/VideoCommon/TextureCacheBase.cpp
++++ b/Source/Core/VideoCommon/TextureCacheBase.cpp
+@@ -2424,6 +2424,14 @@ void TextureCacheBase::CopyRenderTargetToTexture(FramebufferCopyResolvedData& re
+   FinalizeFramebufferCopy(entry, resolved_data);
+ }
+ 
++void TextureCacheBase::OnDraw(bool is_perspective, bool uses_efb_copy)
++{
++  if (is_perspective)
++    m_draws_from_efb_copy = false;
++  else if (uses_efb_copy && !bpmem.blendmode.blend_enable && bpmem.blendmode.color_update)
++    m_draws_from_efb_copy = true;
++}
++
+ void TextureCacheBase::FlushEFBCopies()
+ {
+   if (m_pending_efb_copies.empty())
+@@ -2777,17 +2785,19 @@ bool TextureCacheBase::CreateUtilityTextures()
+ void TextureCacheBase::CopyEFBToCacheEntry(RcTcacheEntry& entry, bool is_depth_copy,
+                                            const MathUtil::Rectangle<int>& src_rect,
+                                            bool scale_by_half, bool linear_filter,
+-                                           EFBCopyFormat dst_format, bool is_intensity, float gamma,
+-                                           bool clamp_top, bool clamp_bottom,
++                                           bool average_samples, EFBCopyFormat dst_format,
++                                           bool is_intensity, float gamma, bool clamp_top,
++                                           bool clamp_bottom,
+                                            const std::array<u32, 3>& filter_coefficients)
+ {
+   // Flush EFB pokes first, as they're expected to be included.
+   g_framebuffer_manager->FlushEFBPokes();
+ 
+   // Get the pipeline which we will be using. If the compilation failed, this will be null.
+-  const AbstractPipeline* copy_pipeline = g_shader_cache->GetEFBCopyToVRAMPipeline(
+-      TextureConversionShaderGen::GetShaderUid(dst_format, is_depth_copy, is_intensity,
+-                                               scale_by_half, 1.0f / gamma, filter_coefficients));
++  const AbstractPipeline* copy_pipeline =
++      g_shader_cache->GetEFBCopyToVRAMPipeline(TextureConversionShaderGen::GetShaderUid(
++          dst_format, is_depth_copy, is_intensity, scale_by_half, average_samples, 1.0f / gamma,
++          filter_coefficients));
+   if (!copy_pipeline)
+   {
+     WARN_LOG_FMT(VIDEO, "Skipping EFB copy to VRAM due to missing pipeline.");
+@@ -3248,6 +3258,21 @@ TextureCacheBase::ResolveFramebufferCopyData(const FramebufferCopyRawData& copy_
+     result.scaled_memory_height = result.memory_height;
+   }
+ 
++  // Games blur a picture by drawing small copies of it several times, with offsets that are about
++  // as large as one of their pixels. With more pixels than that, the offset pictures become
++  // visible.
++  result.average_samples = false;
++  if (g_ActiveConfig.bEFBNativeBlur && g_ActiveConfig.bCopyEFBScaled && m_draws_from_efb_copy &&
++      !result.is_xfb && !copy_data.is_depth_format && copy_data.copy_width <= EFB_WIDTH / 2 &&
++      copy_data.copy_height <= EFB_HEIGHT / 2 && g_framebuffer_manager->GetEFBScale() != 1)
++  {
++    result.scaled_memory_width = result.memory_width;
++    result.scaled_memory_height = result.memory_height;
++    result.average_samples = true;
++  }
++  if (result.is_xfb)
++    m_draws_from_efb_copy = false;
++
+   // Get the base (in memory) format of this efb copy.
+   result.memory_format = TexDecoder_GetEFBCopyBaseFormat(copy_data.efbcopy_format);
+ 
+@@ -3349,13 +3374,13 @@ void TextureCacheBase::CopyRenderTargetToVRam(RcTcacheEntry& entry,
+                                               FramebufferManager* frame_buffer_manager,
+                                               const FramebufferCopyResolvedData& resolved_data)
+ {
+-  CopyEFBToCacheEntry(entry, resolved_data.source_data.is_depth_format,
+-                      resolved_data.source_data.src_rect, resolved_data.source_data.half_scale,
+-                      resolved_data.linear_filter, resolved_data.source_data.efbcopy_format,
+-                      resolved_data.source_data.is_intensity_format,
+-                      resolved_data.source_data.gamma, resolved_data.source_data.clamp_top,
+-                      resolved_data.source_data.clamp_bottom,
+-                      GetVRAMCopyFilterCoefficients(resolved_data.source_data.filter_coefficients));
++  CopyEFBToCacheEntry(
++      entry, resolved_data.source_data.is_depth_format, resolved_data.source_data.src_rect,
++      resolved_data.source_data.half_scale, resolved_data.linear_filter,
++      resolved_data.average_samples, resolved_data.source_data.efbcopy_format,
++      resolved_data.source_data.is_intensity_format, resolved_data.source_data.gamma,
++      resolved_data.source_data.clamp_top, resolved_data.source_data.clamp_bottom,
++      GetVRAMCopyFilterCoefficients(resolved_data.source_data.filter_coefficients));
+ 
+   if (g_ActiveConfig.bGraphicMods)
+   {
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.h b/Source/Core/VideoCommon/TextureCacheBase.h
+index 9d685a7b51..938367fc04 100644
+--- a/Source/Core/VideoCommon/TextureCacheBase.h
++++ b/Source/Core/VideoCommon/TextureCacheBase.h
+@@ -141,6 +141,7 @@ struct FramebufferCopyResolvedData
+   u32 num_blocks_y;
+   u32 covered_range;
+   bool linear_filter;
++  bool average_samples;
+ };
+ 
+ template <>
+@@ -365,6 +366,9 @@ public:
+   // Flushes all pending EFB copies to emulated RAM.
+   void FlushEFBCopies();
+ 
++  // Has to be called for each draw, after its textures were loaded.
++  void OnDraw(bool is_perspective, bool uses_efb_copy);
++
+   // Flush any Bound textures that can't be reused
+   void FlushStaleBinds();
+ 
+@@ -411,13 +415,17 @@ protected:
+                        bool clamp_bottom, const std::array<u32, 3>& filter_coefficients);
+   virtual void CopyEFBToCacheEntry(RcTcacheEntry& entry, bool is_depth_copy,
+                                    const MathUtil::Rectangle<int>& src_rect, bool scale_by_half,
+-                                   bool linear_filter, EFBCopyFormat dst_format, bool is_intensity,
+-                                   float gamma, bool clamp_top, bool clamp_bottom,
++                                   bool linear_filter, bool average_samples,
++                                   EFBCopyFormat dst_format, bool is_intensity, float gamma,
++                                   bool clamp_top, bool clamp_bottom,
+                                    const std::array<u32, 3>& filter_coefficients);
+ 
+   alignas(16) u8* m_temp = nullptr;
+   size_t m_temp_size = 0;
+ 
++  // Whether what is in the EFB comes from a copy of it that was drawn there
++  static inline bool m_draws_from_efb_copy = false;
++
+ private:
+   using TexAddrCache = std::multimap<u32, RcTcacheEntry>;
+   using TexHashCache = std::multimap<u64, RcTcacheEntry>;
+diff --git a/Source/Core/VideoCommon/TextureConverterShaderGen.cpp b/Source/Core/VideoCommon/TextureConverterShaderGen.cpp
+index a8827fdc6f..39ac539e35 100644
+--- a/Source/Core/VideoCommon/TextureConverterShaderGen.cpp
++++ b/Source/Core/VideoCommon/TextureConverterShaderGen.cpp
+@@ -12,7 +12,7 @@
+ namespace TextureConversionShaderGen
+ {
+ TCShaderUid GetShaderUid(EFBCopyFormat dst_format, bool is_depth_copy, bool is_intensity,
+-                         bool scale_by_half, float gamma_rcp,
++                         bool scale_by_half, bool average_samples, float gamma_rcp,
+                          const std::array<u32, 3>& filter_coefficients)
+ {
+   TCShaderUid out;
+@@ -48,6 +48,7 @@ TCShaderUid GetShaderUid(EFBCopyFormat dst_format, bool is_depth_copy, bool is_i
+   uid_data->copy_filter_can_overflow = TextureCacheBase::CopyFilterCanOverflow(filter_coefficients);
+   // If the gamma is needed, then include that too.
+   uid_data->apply_gamma = gamma_rcp != 1.0f;
++  uid_data->average_samples = average_samples;
+ 
+   return out;
+ }
+@@ -103,10 +104,26 @@ ShaderCode GeneratePixelShader(APIType api_type, const UidData* uid_data)
+   WriteHeader(api_type, out);
+ 
+   out.Write("SAMPLER_BINDING(0) uniform sampler2DArray samp0;\n");
+-  out.Write("uint4 SampleEFB(float3 uv, float y_offset) {{\n"
+-            "  float4 tex_sample = texture(samp0, float3(uv.x, clamp(uv.y + (y_offset * "
+-            "pixel_height), clamp_tb.x, clamp_tb.y), {}));\n",
+-            mono_depth ? "0.0" : "uv.z");
++  out.Write("uint4 SampleEFB(float3 uv, float y_offset) {{\n");
++  if (uid_data->average_samples)
++  {
++    // One sample would skip most of the pixels when the EFB has a much higher resolution
++    out.Write(
++        "  float2 size = abs(dFdx(uv.xy)) + abs(dFdy(uv.xy));\n"
++        "  float4 tex_sample = float4(0.0, 0.0, 0.0, 0.0);\n"
++        "  for (int i = 0; i < 16; i++)\n"
++        "  {{\n"
++        "    float2 pos = uv.xy + (float2(float(i & 3), float(i >> 2)) - 1.5) * 0.25 * size;\n"
++        "    pos.y = clamp(pos.y + y_offset * pixel_height, clamp_tb.x, clamp_tb.y);\n"
++        "    tex_sample += texture(samp0, float3(pos, uv.z)) / 16.0;\n"
++        "  }}\n");
++  }
++  else
++  {
++    out.Write("  float4 tex_sample = texture(samp0, float3(uv.x, clamp(uv.y + (y_offset * "
++              "pixel_height), clamp_tb.x, clamp_tb.y), {}));\n",
++              mono_depth ? "0.0" : "uv.z");
++  }
+   if (uid_data->is_depth_copy)
+   {
+     if (!g_backend_info.bSupportsReversedDepthRange)
+diff --git a/Source/Core/VideoCommon/TextureConverterShaderGen.h b/Source/Core/VideoCommon/TextureConverterShaderGen.h
+index 10745cb3dc..fadd01e775 100644
+--- a/Source/Core/VideoCommon/TextureConverterShaderGen.h
++++ b/Source/Core/VideoCommon/TextureConverterShaderGen.h
+@@ -28,6 +28,7 @@ struct UidData
+   u32 all_copy_filter_coefs_needed : 1;
+   u32 copy_filter_can_overflow : 1;
+   u32 apply_gamma : 1;
++  u32 average_samples : 1;
+ };
+ #pragma pack()
+ 
+@@ -37,7 +38,7 @@ ShaderCode GenerateVertexShader(APIType api_type);
+ ShaderCode GeneratePixelShader(APIType api_type, const UidData* uid_data);
+ 
+ TCShaderUid GetShaderUid(EFBCopyFormat dst_format, bool is_depth_copy, bool is_intensity,
+-                         bool scale_by_half, float gamma_rcp,
++                         bool scale_by_half, bool average_samples, float gamma_rcp,
+                          const std::array<u32, 3>& filter_coefficients);
+ 
+ }  // namespace TextureConversionShaderGen
+@@ -57,9 +58,9 @@ struct fmt::formatter<TextureConversionShaderGen::UidData>
+     return fmt::format_to(ctx.out(),
+                           "dst_format: {}, efb_has_alpha: {}, is_depth_copy: {}, is_intensity: {}, "
+                           "scale_by_half: {}, all_copy_filter_coefs_needed: {}, "
+-                          "copy_filter_can_overflow: {}, apply_gamma: {}",
++                          "copy_filter_can_overflow: {}, apply_gamma: {}, average_samples: {}",
+                           dst_format, uid.efb_has_alpha, uid.is_depth_copy, uid.is_intensity,
+                           uid.scale_by_half, uid.all_copy_filter_coefs_needed,
+-                          uid.copy_filter_can_overflow, uid.apply_gamma);
++                          uid.copy_filter_can_overflow, uid.apply_gamma, uid.average_samples);
+   }
+ };
+diff --git a/Source/Core/VideoCommon/VertexManagerBase.cpp b/Source/Core/VideoCommon/VertexManagerBase.cpp
+index 9e4113b0f4..debc629295 100644
+--- a/Source/Core/VideoCommon/VertexManagerBase.cpp
++++ b/Source/Core/VideoCommon/VertexManagerBase.cpp
+@@ -610,6 +610,13 @@ void VertexManagerBase::Flush()
+       }
+     }
+   }
++  if (!m_cull_all)
++  {
++    g_texture_cache->OnDraw(xfmem.projection.type == ProjectionType::Perspective,
++                            std::ranges::any_of(sampled_textures, [](const auto& texture) {
++                              return texture.entry->IsEfbCopy();
++                            }));
++  }
+   vertex_shader_manager.SetConstants(texture_names, xf_state_manager);
+   if (!bpmem.genMode.zfreeze)
+   {
+diff --git a/Source/Core/VideoCommon/VideoConfig.cpp b/Source/Core/VideoCommon/VideoConfig.cpp
+index c93d812257..6287df90eb 100644
+--- a/Source/Core/VideoCommon/VideoConfig.cpp
++++ b/Source/Core/VideoCommon/VideoConfig.cpp
+@@ -217,6 +217,7 @@ void VideoConfig::Refresh()
+   bVISkip = Config::Get(Config::GFX_HACK_VI_SKIP);
+   bSkipPresentingDuplicateXFBs = bVISkip || Config::Get(Config::GFX_HACK_SKIP_DUPLICATE_XFBS);
+   bCopyEFBScaled = Config::Get(Config::GFX_HACK_COPY_EFB_SCALED);
++  bEFBNativeBlur = Config::Get(Config::GFX_HACK_EFB_NATIVE_BLUR);
+   bEFBEmulateFormatChanges = Config::Get(Config::GFX_HACK_EFB_EMULATE_FORMAT_CHANGES);
+   bVertexRounding = Config::Get(Config::GFX_HACK_VERTEX_ROUNDING);
+   iEFBAccessTileSize = Config::Get(Config::GFX_HACK_EFB_ACCESS_TILE_SIZE);
+diff --git a/Source/Core/VideoCommon/VideoConfig.h b/Source/Core/VideoCommon/VideoConfig.h
+index 398f37dcaf..6bf8636613 100644
+--- a/Source/Core/VideoCommon/VideoConfig.h
++++ b/Source/Core/VideoCommon/VideoConfig.h
+@@ -321,6 +321,7 @@ struct VideoConfig final
+   bool bImmediateXFB = false;
+   bool bSkipPresentingDuplicateXFBs = false;
+   bool bCopyEFBScaled = false;
++  bool bEFBNativeBlur = false;
+   int iSafeTextureCache_ColorSamples = 0;
+   float fAspectRatioHackW = 1;  // Initial value needed for the first frame
+   float fAspectRatioHackH = 1;
+-- 
+2.43.0
+
