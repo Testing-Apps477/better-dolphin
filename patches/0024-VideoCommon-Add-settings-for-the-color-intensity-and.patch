@@ -1,0 +1,330 @@
+From ad0db8412484d05262871e5b5b5f790afa0193c6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 02:21:52 +0000
+Subject: [PATCH] VideoCommon: Add settings for the color intensity and
+ brightness
+
+They change the whole picture and can go below the normal look of the
+game, which vibrance can't.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ULKiPruPu2qHKVnQtM1Ku4
+---
+ .../Sys/Shaders/default_pre_post_process.glsl | 18 +++++++++
+ Source/Core/Core/Config/GraphicsSettings.cpp  |  2 +
+ Source/Core/Core/Config/GraphicsSettings.h    |  9 +++++
+ .../Config/Graphics/EnhancementsWidget.cpp    | 39 +++++++++++++++++++
+ .../Config/Graphics/EnhancementsWidget.h      |  2 +
+ Source/Core/VideoCommon/PostProcessing.cpp    | 14 +++++++
+ Source/Core/VideoCommon/QuickMenu.cpp         | 33 ++++++++++++++++
+ Source/Core/VideoCommon/VideoConfig.cpp       |  6 +++
+ Source/Core/VideoCommon/VideoConfig.h         |  4 ++
+ Source/UnitTests/Core/GameSettingsTest.cpp    |  2 +
+ 10 files changed, 129 insertions(+)
+
+diff --git a/Data/Sys/Shaders/default_pre_post_process.glsl b/Data/Sys/Shaders/default_pre_post_process.glsl
+index b4d5266e65..7a44c29ece 100644
+--- a/Data/Sys/Shaders/default_pre_post_process.glsl
++++ b/Data/Sys/Shaders/default_pre_post_process.glsl
+@@ -406,6 +406,18 @@ float4 LinearGammaCorrectedSample(float gamma)
+ 	return color;
+ }
+ 
++// The color is in gamma space, where equal steps look about equally large
++float3 AdjustPicture(float3 color)
++{
++	// Moves the color away from or towards a gray of the same brightness
++	float gray = dot(color, float3(0.299, 0.587, 0.114));
++	color = clamp(lerp(float3(gray), color, color_intensity), 0.0, 1.0);
++
++	// Lower values also make white darker, like on a TV. Higher values can't make it any brighter,
++	// so they brighten what is below it.
++	return brightness > 1.0 ? pow(color, float3(1.0 / brightness)) : color * brightness;
++}
++
+ void main()
+ {
+ 	// This tries to fall back on GPU HW sampling if it can (it won't be gamma corrected).
+@@ -438,6 +450,12 @@ void main()
+ 		color.rgb = pow(color.rgb, float3(game_gamma));
+ 	}
+ 
++	if (color_intensity != 1.0 || brightness != 1.0)
++	{
++		color.rgb = pow(color.rgb, float3(1.0 / game_gamma));
++		color.rgb = pow(AdjustPicture(color.rgb), float3(game_gamma));
++	}
++
+ 	if (OptionEnabled(correct_color_space))
+ 	{
+ 		if (game_color_space == 0)
+diff --git a/Source/Core/Core/Config/GraphicsSettings.cpp b/Source/Core/Core/Config/GraphicsSettings.cpp
+index 98916f0f97..5b743428ea 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.cpp
++++ b/Source/Core/Core/Config/GraphicsSettings.cpp
+@@ -197,6 +197,8 @@ const Info<float> GFX_CC_SDR_DISPLAY_CUSTOM_GAMMA{
+     {System::GFX, "ColorCorrection", "SDRDisplayCustomGamma"}, 2.2f};
+ const Info<float> GFX_CC_HDR_PAPER_WHITE_NITS{{System::GFX, "ColorCorrection", "HDRPaperWhiteNits"},
+                                               203.f};
++const Info<int> GFX_CC_COLOR_INTENSITY{{System::GFX, "ColorCorrection", "ColorIntensity"}, 100};
++const Info<int> GFX_CC_BRIGHTNESS{{System::GFX, "ColorCorrection", "Brightness"}, 100};
+ 
+ // Graphics.Stereoscopy
+ 
+diff --git a/Source/Core/Core/Config/GraphicsSettings.h b/Source/Core/Core/Config/GraphicsSettings.h
+index fc8a849fdb..db08d554e6 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.h
++++ b/Source/Core/Core/Config/GraphicsSettings.h
+@@ -165,6 +165,15 @@ extern const Info<bool> GFX_CC_SDR_DISPLAY_GAMMA_SRGB;
+ extern const Info<float> GFX_CC_SDR_DISPLAY_CUSTOM_GAMMA;
+ extern const Info<float> GFX_CC_HDR_PAPER_WHITE_NITS;
+ 
++// Percentages, 100 is the normal look of the game
++static constexpr int GFX_CC_COLOR_INTENSITY_MIN = 0;
++static constexpr int GFX_CC_COLOR_INTENSITY_MAX = 200;
++static constexpr int GFX_CC_BRIGHTNESS_MIN = 20;
++static constexpr int GFX_CC_BRIGHTNESS_MAX = 150;
++
++extern const Info<int> GFX_CC_COLOR_INTENSITY;
++extern const Info<int> GFX_CC_BRIGHTNESS;
++
+ // Graphics.Stereoscopy
+ 
+ extern const Info<StereoMode> GFX_STEREO_MODE;
+diff --git a/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp b/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp
+index c5bfb2f7f9..9caf3e6016 100644
+--- a/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp
++++ b/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.cpp
+@@ -255,6 +255,7 @@ void EnhancementsWidget::CreateWidgets()
+   }
+ 
+   main_layout->addWidget(enhancements_box);
++  main_layout->addWidget(CreatePictureBox());
+   main_layout->addWidget(CreateSceneEffectsBox());
+   main_layout->addWidget(stereoscopy_box);
+   main_layout->addStretch();
+@@ -262,6 +263,43 @@ void EnhancementsWidget::CreateWidgets()
+   setLayout(main_layout);
+ }
+ 
++QGroupBox* EnhancementsWidget::CreatePictureBox()
++{
++  m_picture_box = new QGroupBox(tr("Picture"));
++  auto* const layout = new QGridLayout();
++  m_picture_box->setLayout(layout);
++
++  const auto add_setting = [&](const QString& name, const QString& description,
++                               const Config::Info<int>& setting, int minimum, int maximum) {
++    auto* const slider = new ConfigSlider(minimum, maximum, setting, m_game_layer, 10);
++    slider->SetTitle(name);
++    slider->SetDescription(description);
++    auto* const number = new ConfigInteger(minimum, maximum, setting, m_game_layer, 5);
++    number->setSuffix(QStringLiteral(" %"));
++    number->SetTitle(name);
++    number->SetDescription(description);
++
++    const int row = layout->rowCount();
++    layout->addWidget(new QLabel(name), row, 0);
++    layout->addWidget(slider, row, 1);
++    layout->addWidget(number, row, 2);
++  };
++
++  add_setting(tr("Color Intensity"),
++              tr("How strong the colors of the whole picture are. 100 % is the normal look of the "
++                 "game, lower values are calmer, and 0 % is black and white.<br><br>"
++                 "<dolphin_emphasis>If unsure, select 100 %.</dolphin_emphasis>"),
++              Config::GFX_CC_COLOR_INTENSITY, Config::GFX_CC_COLOR_INTENSITY_MIN,
++              Config::GFX_CC_COLOR_INTENSITY_MAX);
++  add_setting(tr("Brightness"),
++              tr("How bright the whole picture is. 100 % is the normal look of the game."
++                 "<br><br><dolphin_emphasis>If unsure, select 100 %.</dolphin_emphasis>"),
++              Config::GFX_CC_BRIGHTNESS, Config::GFX_CC_BRIGHTNESS_MIN,
++              Config::GFX_CC_BRIGHTNESS_MAX);
++
++  return m_picture_box;
++}
++
+ QGroupBox* EnhancementsWidget::CreateSceneEffectsBox()
+ {
+   auto* const box = new QGroupBox(tr("Scene Effects"));
+@@ -436,6 +474,7 @@ void EnhancementsWidget::OnBackendChanged()
+ {
+   m_output_resampling_combo->setEnabled(g_backend_info.bSupportsPostProcessing);
+   m_configure_color_correction->setEnabled(g_backend_info.bSupportsPostProcessing);
++  m_picture_box->setEnabled(g_backend_info.bSupportsPostProcessing);
+   m_hdr->setEnabled(g_backend_info.bSupportsHDROutput);
+ 
+   // Stereoscopy
+diff --git a/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.h b/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.h
+index 1a22863a42..f33ee3a29d 100644
+--- a/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.h
++++ b/Source/Core/DolphinQt/Config/Graphics/EnhancementsWidget.h
+@@ -35,6 +35,7 @@ public:
+ 
+ private:
+   void CreateWidgets();
++  QGroupBox* CreatePictureBox();
+   QGroupBox* CreateSceneEffectsBox();
+   void ConnectWidgets();
+   void AddDescriptions();
+@@ -54,6 +55,7 @@ private:
+   ConfigChoice* m_output_resampling_combo;
+   ConfigStringChoice* m_post_processing_effect;
+   ToolTipPushButton* m_configure_color_correction;
++  QGroupBox* m_picture_box;
+   QPushButton* m_configure_post_processing_effect;
+   ConfigBool* m_scaled_efb_copy;
+   ConfigBool* m_per_pixel_lighting;
+diff --git a/Source/Core/VideoCommon/PostProcessing.cpp b/Source/Core/VideoCommon/PostProcessing.cpp
+index b4e80e46ed..e18be71ae1 100644
+--- a/Source/Core/VideoCommon/PostProcessing.cpp
++++ b/Source/Core/VideoCommon/PostProcessing.cpp
+@@ -460,6 +460,8 @@ bool PostProcessing::IsColorCorrectionActive() const
+   // (it might have still helped with gamma correct sampling, but it's not worth running it).
+   return g_ActiveConfig.color_correction.bCorrectColorSpace ||
+          g_ActiveConfig.color_correction.bCorrectGamma ||
++         g_ActiveConfig.color_correction.iColorIntensity != 100 ||
++         g_ActiveConfig.color_correction.iBrightness != 100 ||
+          m_framebuffer_format == AbstractTextureFormat::RGBA16F;
+ }
+ 
+@@ -637,6 +639,11 @@ std::string PostProcessing::GetUniformBufferHeader(bool user_post_process) const
+   ss << "  int hdr_output;\n";
+   ss << "  float hdr_paper_white_nits;\n";
+   ss << "  float hdr_sdr_white_nits;\n";
++  ss << "  float color_intensity;\n";
++  ss << "  float brightness;\n";
++  // The options of the shader have to start at a multiple of 16 bytes
++  for (u32 i = 0; i < 3; i++)
++    ss << "  int ubo_align_" << unused_counter++ << "_;\n";
+ 
+   if (user_post_process)
+   {
+@@ -856,7 +863,11 @@ struct BuiltinUniforms
+   s32 hdr_output;
+   float hdr_paper_white_nits;
+   float hdr_sdr_white_nits;
++  float color_intensity;
++  float brightness;
++  std::array<s32, 3> padding;
+ };
++static_assert(sizeof(BuiltinUniforms) % 16 == 0);
+ 
+ size_t PostProcessing::CalculateUniformsSize(bool user_post_process) const
+ {
+@@ -912,6 +923,9 @@ void PostProcessing::FillUniformBuffer(const MathUtil::Rectangle<int>& src,
+   builtin_uniforms.hdr_paper_white_nits = g_ActiveConfig.color_correction.fHDRPaperWhiteNits;
+   // A value of 1 1 1 usually matches 80 nits in HDR
+   builtin_uniforms.hdr_sdr_white_nits = 80.f;
++  builtin_uniforms.color_intensity = g_ActiveConfig.color_correction.iColorIntensity / 100.f;
++  builtin_uniforms.brightness = g_ActiveConfig.color_correction.iBrightness / 100.f;
++  builtin_uniforms.padding = {};
+ 
+   std::memcpy(buffer, &builtin_uniforms, sizeof(builtin_uniforms));
+   buffer += sizeof(builtin_uniforms);
+diff --git a/Source/Core/VideoCommon/QuickMenu.cpp b/Source/Core/VideoCommon/QuickMenu.cpp
+index 254d993c63..13b4cab3d0 100644
+--- a/Source/Core/VideoCommon/QuickMenu.cpp
++++ b/Source/Core/VideoCommon/QuickMenu.cpp
+@@ -216,6 +216,8 @@ std::string OnOff(bool value)
+ const std::array GRAPHICS_SETTINGS{
+     &Config::GFX_EFB_SCALE.GetLocation(),
+     &Config::GFX_ASPECT_RATIO.GetLocation(),
++    &Config::GFX_CC_COLOR_INTENSITY.GetLocation(),
++    &Config::GFX_CC_BRIGHTNESS.GetLocation(),
+     &Config::GFX_HIRES_TEXTURES.GetLocation(),
+     &Config::GFX_HIRES_MATERIAL_MAPS.GetLocation(),
+     &Config::GFX_SCENE_OCCLUSION.GetLocation(),
+@@ -287,6 +289,29 @@ Row ToggleRow(std::string label, const Config::Info<bool>& setting)
+           .confirm = toggle};
+ }
+ 
++// A percentage where 100 is normal. Selecting it goes back to that.
++Row PercentageRow(std::string label, const Config::Info<int>& setting, int minimum, int maximum)
++{
++  constexpr int STEP = 5;
++  return {.label = std::move(label),
++          .value =
++              [&setting] {
++                const int value = Config::Get(setting);
++                return value == 100 ? "Normal" : fmt::format("{} %", value);
++              },
++          .change =
++              [&setting, minimum, maximum](int direction) {
++                SetForGame(setting,
++                           std::clamp(Config::Get(setting) + direction * STEP, minimum, maximum));
++                return Action::None;
++              },
++          .confirm =
++              [&setting] {
++                SetForGame(setting, 100);
++                return Action::None;
++              }};
++}
++
+ // An effect that is either off or has a strength
+ Row EffectRow(std::string label, const Config::Info<bool>& enabled,
+               const Config::Info<int>& strength, int maximum)
+@@ -423,6 +448,14 @@ std::vector<Row> CreateGraphicsPage()
+                         SetForGame(Config::GFX_ASPECT_RATIO, AspectMode(new_mode));
+                         return Action::None;
+                       }});
++  if (g_backend_info.bSupportsPostProcessing)
++  {
++    rows.push_back(PercentageRow("Color Intensity", Config::GFX_CC_COLOR_INTENSITY,
++                                 Config::GFX_CC_COLOR_INTENSITY_MIN,
++                                 Config::GFX_CC_COLOR_INTENSITY_MAX));
++    rows.push_back(PercentageRow("Brightness", Config::GFX_CC_BRIGHTNESS,
++                                 Config::GFX_CC_BRIGHTNESS_MIN, Config::GFX_CC_BRIGHTNESS_MAX));
++  }
+   rows.push_back(ToggleRow("Custom Textures", Config::GFX_HIRES_TEXTURES));
+   rows.push_back(ToggleRow("Material Maps", Config::GFX_HIRES_MATERIAL_MAPS));
+   rows.push_back(EffectRow("Ambient Occlusion", Config::GFX_SCENE_OCCLUSION,
+diff --git a/Source/Core/VideoCommon/VideoConfig.cpp b/Source/Core/VideoCommon/VideoConfig.cpp
+index 8b0f10cbd4..c93d812257 100644
+--- a/Source/Core/VideoCommon/VideoConfig.cpp
++++ b/Source/Core/VideoCommon/VideoConfig.cpp
+@@ -184,6 +184,12 @@ void VideoConfig::Refresh()
+   color_correction.bSDRDisplayGammaSRGB = Config::Get(Config::GFX_CC_SDR_DISPLAY_GAMMA_SRGB);
+   color_correction.fSDRDisplayCustomGamma = Config::Get(Config::GFX_CC_SDR_DISPLAY_CUSTOM_GAMMA);
+   color_correction.fHDRPaperWhiteNits = Config::Get(Config::GFX_CC_HDR_PAPER_WHITE_NITS);
++  color_correction.iColorIntensity =
++      std::clamp(Config::Get(Config::GFX_CC_COLOR_INTENSITY), Config::GFX_CC_COLOR_INTENSITY_MIN,
++                 Config::GFX_CC_COLOR_INTENSITY_MAX);
++  color_correction.iBrightness =
++      std::clamp(Config::Get(Config::GFX_CC_BRIGHTNESS), Config::GFX_CC_BRIGHTNESS_MIN,
++                 Config::GFX_CC_BRIGHTNESS_MAX);
+ 
+   stereo_mode = Config::Get(Config::GFX_STEREO_MODE);
+   stereo_per_eye_resolution_full = Config::Get(Config::GFX_STEREO_PER_EYE_RESOLUTION_FULL);
+diff --git a/Source/Core/VideoCommon/VideoConfig.h b/Source/Core/VideoCommon/VideoConfig.h
+index 630bd2c033..398f37dcaf 100644
+--- a/Source/Core/VideoCommon/VideoConfig.h
++++ b/Source/Core/VideoCommon/VideoConfig.h
+@@ -246,6 +246,10 @@ struct VideoConfig final
+     // 203 is a good default value that matches the brightness of many SDR screens.
+     // It's also the value recommended by the ITU.
+     float fHDRPaperWhiteNits = 203.f;
++
++    // Picture adjustments, as percentages:
++    int iColorIntensity = 100;
++    int iBrightness = 100;
+   } color_correction;
+ 
+   // Information
+diff --git a/Source/UnitTests/Core/GameSettingsTest.cpp b/Source/UnitTests/Core/GameSettingsTest.cpp
+index 64171b936b..52367f563d 100644
+--- a/Source/UnitTests/Core/GameSettingsTest.cpp
++++ b/Source/UnitTests/Core/GameSettingsTest.cpp
+@@ -28,6 +28,8 @@ const std::array TOGGLES{
+ 
+ const std::array NUMBERS{
+     &Config::GFX_EFB_SCALE,
++    &Config::GFX_CC_COLOR_INTENSITY,
++    &Config::GFX_CC_BRIGHTNESS,
+     &Config::GFX_SCENE_OCCLUSION_STRENGTH,
+     &Config::GFX_SURFACE_SHINE_STRENGTH,
+     &Config::GFX_SCENE_BLOOM_STRENGTH,
+-- 
+2.43.0
+

@@ -18,6 +18,8 @@ In *Graphics > Advanced*, turn on **Load Custom Textures** and **Load Material M
 
 In *Graphics > Enhancements*, under **Scene Effects**, turn on the effects that you want. At 100 %, **Surface Shine**, **Bloom**, **Vibrance** and **Vignette** use the same numbers as the settings that HenrikoMagnifico's packs come with for Ishiiruka, and **Sun Rays** come close to them. Those settings leave **Tone Mapping** off. If parts of a game are missing the effects, set *Apply* to *At the End of the Frame*. All of this can also be set for one game in its *Properties*.
 
+If the colors of a game are too strong or too bright, lower **Color Intensity** or **Brightness** under **Picture** on the same page, or in *Graphics* in the quick menu, where they only change that game. 100 % is the normal look. They change the whole picture, including menus and text, but not screenshots.
+
 ### Hotkeys
 
 **Hotkeys:** every controller has its own hotkeys, and they all work without switching. In *Options > Hotkey Settings*, select a controller under *Device* to see or change them, or use *Hotkeys for This Device* in the window of a controller. The hotkeys of a controller only work while you hold its **Hold to Enable** button, if one is set. A hotkey that is itself a combination, such as L3 + R3, works without it. The game ignores that controller in the meantime. *Default* gives a gamepad this layout, with Back (Select) as the button to hold:
