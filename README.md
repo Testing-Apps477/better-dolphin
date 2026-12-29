@@ -55,7 +55,11 @@ X marks a cheat as a favorite, which keeps it at the top. Y picks a cheat up, up
 
 It saves and loads states, shows the screenshot of the selected slot, and changes graphics, sound and speed, and has the list of achievements. Changes to graphics show when the game continues. They are saved for that game only, like the ones in its *Properties*, and *Use General Settings* removes them again. It isn't available during NetPlay.
 
+The menu opens where you closed it, on the same page and row, for as long as the game runs. Closing the game or starting another one goes back to the first page.
+
 ### Save states
+
+When a game starts, the slot with its most recent save state is selected, so *Load State* loads that one. It isn't loaded on its own. Without any save states, slot 1 is selected.
 
 Each game has 999 save state slots. Existing save states keep working. Every state saved to a slot gets a small screenshot, a `.png` file next to it in the `StateSaves` folder, which is shown when you select the slot with a hotkey. The hotkeys go through all slots and then start over. Going back from slot 1 goes to the last used slot. *Emulation > Select State Slot > Select Other Slot* goes to any slot.
 
