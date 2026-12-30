@@ -1,12 +1,11 @@
-From 9c7c8c5983eb8cc82c0924c2a9c24ba0e5d51a19 Mon Sep 17 00:00:00 2001
+From bc558a3c3e57026058b296a7ffcc2928544abd81 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Tue, 29 Dec 2026 23:53:28 +0000
 Subject: [PATCH] Achievements: Export what the achievements of a game check
 
 RetroAchievements sends the conditions of all achievements when a game
 starts. Export Achievement Rules saves them as a JSON file, in the
-quick menu's achievement settings and in the Progress tab of Dolphin's
-window. Only known fields are copied, so nothing about the account gets
+quick menu and in the Progress tab of Dolphin's window. Only known fields are copied, so nothing about the account gets
 into the file.
 ---
  Source/Core/Core/AchievementManager.cpp       |  41 +++++
@@ -17,10 +16,10 @@ into the file.
  .../AchievementProgressWidget.cpp             |  27 +++
  .../Achievements/AchievementProgressWidget.h  |   2 +
  .../Achievements/AchievementsWindow.cpp       |   1 +
- Source/Core/VideoCommon/QuickMenu.cpp         |  14 ++
+ Source/Core/VideoCommon/QuickMenu.cpp         |  10 ++
  .../UnitTests/Core/AchievementRulesTest.cpp   |  71 ++++++++
  Source/UnitTests/Core/CMakeLists.txt          |   1 +
- 11 files changed, 363 insertions(+)
+ 11 files changed, 359 insertions(+)
  create mode 100644 Source/Core/Core/AchievementRules.cpp
  create mode 100644 Source/Core/Core/AchievementRules.h
  create mode 100644 Source/UnitTests/Core/AchievementRulesTest.cpp
@@ -431,37 +430,26 @@ index 2b38afd..3c5af6b 100644
  QLabel:disabled, QCheckBox:disabled { color: #8DB9DA; }
  QGroupBox {
 diff --git a/Source/Core/VideoCommon/QuickMenu.cpp b/Source/Core/VideoCommon/QuickMenu.cpp
-index 6fc52f8..9c60f7d 100644
+index 6fc52f8..5bf90ab 100644
 --- a/Source/Core/VideoCommon/QuickMenu.cpp
 +++ b/Source/Core/VideoCommon/QuickMenu.cpp
-@@ -238,6 +238,7 @@ std::shared_ptr<const State::Screenshot> s_picture;
- std::unique_ptr<AbstractTexture> s_picture_texture;
- 
- void ShowPage(Page page);
-+std::string GetFileName(const std::string& path);
- 
- std::string OnOff(bool value)
- {
-@@ -758,6 +759,19 @@ std::vector<Row> CreateAchievementSettingsPage()
-                   // Turning it on would have to restart the game.
-                   .enabled = [] { return Config::Get(Config::RA_HARDCORE_ENABLED); },
-                   .ask_first = true});
-+  rows.push_back({.label = "Export Achievement Rules",
-+                  .confirm =
-+                      [] {
-+                        std::string error;
-+                        const std::string path =
-+                            AchievementManager::GetInstance().ExportRules(&error);
-+                        s_notice = path.empty() ? error :
-+                                                  "Saved in Achievement Rules in Dolphin's user "
-+                                                  "folder, as " +
-+                                                      GetFileName(path);
-+                        return Action::None;
-+                      },
-+                  .enabled = [] { return !s_achievements.list->sets.empty(); }});
-   return rows;
- }
- 
+@@ -426,6 +426,16 @@ std::vector<Row> CreateMainPage()
+     const auto& sets = s_achievements.list->sets;
+     return sets.empty() ? ">" : fmt::format("{} / {}  >", sets[0].unlocked, sets[0].total);
+   };
++  if (!s_achievements.list->sets.empty())
++  {
++    rows.push_back({.label = "Export Achievement Rules", .confirm = [] {
++                      std::string error;
++                      const std::string path =
++                          AchievementManager::GetInstance().ExportRules(&error);
++                      s_notice = path.empty() ? error : "Saved in the Achievement Rules folder";
++                      return Action::None;
++                    }});
++  }
+ #endif  // USE_RETRO_ACHIEVEMENTS
+   rows.push_back(ActionRow("Take Screenshot", Action::TakeScreenshot));
+   rows.push_back(ActionRow("Toggle Fullscreen", Action::ToggleFullscreen));
 diff --git a/Source/UnitTests/Core/AchievementRulesTest.cpp b/Source/UnitTests/Core/AchievementRulesTest.cpp
 new file mode 100644
 index 0000000..cb79f42
