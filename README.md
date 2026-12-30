@@ -87,6 +87,8 @@ Sign in under *Tools > Achievements* before you start a game. Dolphin's own wind
 
 - **Leaderboards:** the live time or score shows at the bottom right, and a popup says when an attempt starts, fails or is submitted.
 
+*Export Achievement Rules* saves what each achievement and leaderboard of the running game checks as a file, for example to find out if one that you missed can still be earned. It is on the first page of the quick menu, and in *Tools > Achievements > Progress*. The file is named after the game and goes to `Achievement Rules` in Dolphin's user folder. The condition is in `MemAddr`, in the notation of RetroAchievements. The file only has what RetroAchievements sent when the game started, for the game and its subsets, and nothing about your account. Exporting doesn't unlock anything.
+
 To try your changes, use *Show a Sample Popup*, *Show the Set Complete Popup* and *Show Sample Trackers* in Dolphin's window. They don't need a game: without one, the samples show over Dolphin's window, with their sounds. In the list's settings, the previews show over the menu.
 
 ### Guide

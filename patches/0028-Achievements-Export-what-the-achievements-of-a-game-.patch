@@ -1,0 +1,544 @@
+From bc558a3c3e57026058b296a7ffcc2928544abd81 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 23:53:28 +0000
+Subject: [PATCH] Achievements: Export what the achievements of a game check
+
+RetroAchievements sends the conditions of all achievements when a game
+starts. Export Achievement Rules saves them as a JSON file, in the
+quick menu and in the Progress tab of Dolphin's window. Only known fields are copied, so nothing about the account gets
+into the file.
+---
+ Source/Core/Core/AchievementManager.cpp       |  41 +++++
+ Source/Core/Core/AchievementManager.h         |   6 +
+ Source/Core/Core/AchievementRules.cpp         | 161 ++++++++++++++++++
+ Source/Core/Core/AchievementRules.h           |  37 ++++
+ Source/Core/Core/CMakeLists.txt               |   2 +
+ .../AchievementProgressWidget.cpp             |  27 +++
+ .../Achievements/AchievementProgressWidget.h  |   2 +
+ .../Achievements/AchievementsWindow.cpp       |   1 +
+ Source/Core/VideoCommon/QuickMenu.cpp         |  10 ++
+ .../UnitTests/Core/AchievementRulesTest.cpp   |  71 ++++++++
+ Source/UnitTests/Core/CMakeLists.txt          |   1 +
+ 11 files changed, 359 insertions(+)
+ create mode 100644 Source/Core/Core/AchievementRules.cpp
+ create mode 100644 Source/Core/Core/AchievementRules.h
+ create mode 100644 Source/UnitTests/Core/AchievementRulesTest.cpp
+
+diff --git a/Source/Core/Core/AchievementManager.cpp b/Source/Core/Core/AchievementManager.cpp
+index 2f95af6..2e24fa4 100644
+--- a/Source/Core/Core/AchievementManager.cpp
++++ b/Source/Core/Core/AchievementManager.cpp
+@@ -27,6 +27,7 @@
+ #include "Common/Version.h"
+ #include "Common/WorkQueueThread.h"
+ #include "Core/AchievementApprovedHash.h"
++#include "Core/AchievementRules.h"
+ #include "Core/ActionReplay.h"
+ #include "Core/Config/AchievementSettings.h"
+ #include "Core/Config/FreeLookSettings.h"
+@@ -1015,6 +1016,38 @@ void AchievementManager::DoState(PointerWrap& p)
+   p.DoMarker("AchievementManager");
+ }
+ 
++std::string AchievementManager::ExportRules(std::string* error) const
++{
++  std::string answer;
++  u32 game_id = 0;
++  {
++    std::lock_guard lg{m_lock};
++    const rc_client_game_t* const game = m_client ? rc_client_get_game_info(m_client) : nullptr;
++    if (game)
++    {
++      game_id = game->id;
++      answer = m_rules_answer;
++    }
++  }
++  if (game_id == 0)
++  {
++    *error = "Start a game with achievements first.";
++    return {};
++  }
++
++  const auto rules = AchievementRules::Parse(answer);
++  if (!rules || rules->game_id != game_id)
++  {
++    *error = "There are no rules for this game.";
++    return {};
++  }
++
++  std::string path = AchievementRules::Save(*rules);
++  if (path.empty())
++    *error = "The file couldn't be saved.";
++  return path;
++}
++
+ void AchievementManager::CloseGame()
+ {
+   m_queue.Cancel();
+@@ -1031,6 +1064,7 @@ void AchievementManager::CloseGame()
+     m_subset_badges.clear();
+     m_leaderboard_map.clear();
+     m_rich_presence.fill('\0');
++    m_rules_answer.clear();
+     m_system.store(nullptr, std::memory_order_release);
+     if (Config::Get(Config::RA_DISCORD_PRESENCE_ENABLED))
+       Discord::UpdateDiscordPresence();
+@@ -1653,6 +1687,13 @@ void AchievementManager::Request(const rc_api_request_t* request,
+           server_response.body = reinterpret_cast<const char*>(http_response->data());
+           server_response.body_length = http_response->size();
+           server_response.http_status_code = http_request.GetLastResponseCode();
++          if (server_response.http_status_code == 200 &&
++              AchievementRules::IsRulesRequest(post_data))
++          {
++            auto& instance = AchievementManager::GetInstance();
++            std::lock_guard lg{instance.m_lock};
++            instance.m_rules_answer.assign(server_response.body, server_response.body_length);
++          }
+           callback(&server_response, callback_data);
+         }
+         else
+diff --git a/Source/Core/Core/AchievementManager.h b/Source/Core/Core/AchievementManager.h
+index fa11136..0517468 100644
+--- a/Source/Core/Core/AchievementManager.h
++++ b/Source/Core/Core/AchievementManager.h
+@@ -199,6 +199,10 @@ public:
+ 
+   void DoState(PointerWrap& p);
+ 
++  // Saves what the achievements of the running game check as a file. Returns its path, or an empty
++  // string with a reason in "error".
++  std::string ExportRules(std::string* error) const;
++
+   void CloseGame();
+   void Logout();
+   void Shutdown();
+@@ -321,6 +325,8 @@ private:
+   std::unordered_map<AchievementId, Badge> m_locked_badges;
+   std::unordered_map<u32, Badge> m_subset_badges;
+   RichPresence m_rich_presence;
++  // The answer with the achievements of the running game, for ExportRules
++  std::string m_rules_answer;
+   std::chrono::steady_clock::time_point m_last_rp_time = std::chrono::steady_clock::now();
+ 
+   Common::Lazy<picojson::value> m_ini_root{LoadApprovedList};
+diff --git a/Source/Core/Core/AchievementRules.cpp b/Source/Core/Core/AchievementRules.cpp
+new file mode 100644
+index 0000000..cc5cd5e
+--- /dev/null
++++ b/Source/Core/Core/AchievementRules.cpp
+@@ -0,0 +1,161 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Core/AchievementRules.h"
++
++#include <algorithm>
++#include <span>
++#include <utility>
++
++#include <fmt/format.h>
++#include <picojson.h>
++
++#include "Common/CommonPaths.h"
++#include "Common/FileUtil.h"
++#include "Common/JsonUtil.h"
++
++namespace AchievementRules
++{
++namespace
++{
++constexpr const char* GAME_FIELDS[] = {"GameId", "ID", "Title", "ConsoleId", "ConsoleID"};
++constexpr const char* SET_FIELDS[] = {"AchievementSetId", "GameId", "Title", "Type"};
++constexpr const char* ACHIEVEMENT_FIELDS[] = {"ID",    "Title",   "Description", "Points", "Type",
++                                              "Flags", "MemAddr", "Modified",    "Created"};
++constexpr const char* LEADERBOARD_FIELDS[] = {"ID", "Title", "Description", "Format", "Mem"};
++
++// picojson would sort the fields by name and escape every slash, which is harder to read.
++std::string Quote(std::string_view text)
++{
++  std::string result = "\"";
++  for (const char c : text)
++  {
++    if (c == '"' || c == '\\')
++      result += {'\\', c};
++    else if (c == '\n')
++      result += "\\n";
++    else if (static_cast<u8>(c) < 0x20)
++      result += fmt::format("\\u{:04x}", static_cast<u8>(c));
++    else
++      result += c;
++  }
++  return result + '"';
++}
++
++const picojson::value* Find(const picojson::value& value, const char* name)
++{
++  if (!value.is<picojson::object>())
++    return nullptr;
++  const auto& object = value.get<picojson::object>();
++  const auto it = object.find(name);
++  return it == object.end() ? nullptr : &it->second;
++}
++
++std::span<const picojson::value> FindArray(const picojson::value& value, const char* name)
++{
++  const picojson::value* const array = Find(value, name);
++  if (!array || !array->is<picojson::array>())
++    return {};
++  return array->get<picojson::array>();
++}
++
++// One line for each field, without the brackets
++std::string WriteFields(const picojson::value& value, std::span<const char* const> fields,
++                        std::string_view indent)
++{
++  std::string text;
++  for (const char* const name : fields)
++  {
++    const picojson::value* const field = Find(value, name);
++    if (!field || field->is<picojson::object>() || field->is<picojson::array>())
++      continue;
++    text += fmt::format("{}{}\"{}\": {}", text.empty() ? "" : ",\n", indent, name,
++                        field->is<std::string>() ? Quote(field->get<std::string>()) :
++                                                   field->serialize());
++  }
++  return text;
++}
++
++std::string WriteArray(std::span<const picojson::value> values, std::span<const char* const> fields)
++{
++  std::string text;
++  for (const picojson::value& value : values)
++  {
++    text += fmt::format("{}        {{\n{}\n        }}", text.empty() ? "" : ",\n",
++                        WriteFields(value, fields, "          "));
++  }
++  return text.empty() ? "[]" : fmt::format("[\n{}\n      ]", text);
++}
++}  // namespace
++
++bool IsRulesRequest(std::string_view post_data)
++{
++  // "patch" is the older request.
++  return post_data.starts_with("r=achievementsets&") || post_data.starts_with("r=patch&");
++}
++
++std::optional<Rules> Parse(const std::string& answer)
++{
++  picojson::value root;
++  if (!picojson::parse(root, answer).empty())
++    return std::nullopt;
++
++  // The older answer has a single set, which is also the game.
++  const picojson::value* const old_set = Find(root, "PatchData");
++  const picojson::value& game = old_set ? *old_set : root;
++  const auto sets = old_set ? std::span(old_set, 1) : FindArray(root, "Sets");
++
++  std::string sets_text;
++  for (const picojson::value& set : sets)
++  {
++    const auto achievements = FindArray(set, "Achievements");
++    if (achievements.empty())
++      continue;
++    std::string fields = WriteFields(set, SET_FIELDS, "      ");
++    if (!fields.empty())
++      fields += ",\n";
++    sets_text += fmt::format("{}    {{\n{}      \"Achievements\": {},\n"
++                             "      \"Leaderboards\": {}\n    }}",
++                             sets_text.empty() ? "" : ",\n", fields,
++                             WriteArray(achievements, ACHIEVEMENT_FIELDS),
++                             WriteArray(FindArray(set, "Leaderboards"), LEADERBOARD_FIELDS));
++  }
++  if (sets_text.empty() || !game.is<picojson::object>())
++    return std::nullopt;
++
++  const auto& game_object = game.get<picojson::object>();
++  Rules rules;
++  rules.game_id = ReadNumericFromJson<u32>(game_object, old_set ? "ID" : "GameId").value_or(0);
++  rules.game_title = ReadStringFromJson(game_object, "Title").value_or("");
++  std::string fields = WriteFields(game, GAME_FIELDS, "  ");
++  if (!fields.empty())
++    fields += ",\n";
++  rules.text = fmt::format("{{\n{}  \"Sets\": [\n{}\n  ]\n}}\n", fields, sets_text);
++  return rules;
++}
++
++std::string GetFolder()
++{
++  return File::GetUserPath(D_USER_IDX) + "Achievement Rules" DIR_SEP;
++}
++
++std::string GetFileName(const Rules& rules)
++{
++  std::string name = rules.game_title;
++  std::erase_if(name, [](char c) {
++    return static_cast<u8>(c) < 0x20 || std::string_view("<>:\"/\\|?*").contains(c);
++  });
++  const size_t first = name.find_first_not_of(" .");
++  if (first == std::string::npos)
++    return fmt::format("Game {}.json", rules.game_id);
++  return name.substr(first, name.find_last_not_of(" .") - first + 1) + ".json";
++}
++
++std::string Save(const Rules& rules)
++{
++  const std::string path = GetFolder() + GetFileName(rules);
++  if (!File::CreateFullPath(path) || !File::WriteStringToFile(path, rules.text))
++    return {};
++  return path;
++}
++}  // namespace AchievementRules
+diff --git a/Source/Core/Core/AchievementRules.h b/Source/Core/Core/AchievementRules.h
+new file mode 100644
+index 0000000..1d11190
+--- /dev/null
++++ b/Source/Core/Core/AchievementRules.h
+@@ -0,0 +1,37 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "Common/CommonTypes.h"
++
++// What the achievements of a game check, from the answer that RetroAchievements sends when the game
++// starts. "MemAddr" is the condition, in the notation of RetroAchievements.
++namespace AchievementRules
++{
++struct Rules
++{
++  u32 game_id = 0;
++  std::string game_title;
++  // JSON, in the same layout as the export of Vintage Duo
++  std::string text;
++};
++
++// Whether the request asks for the achievements of a game.
++bool IsRulesRequest(std::string_view post_data);
++
++// Only copies known fields, so nothing about the account gets in. Returns nothing if the answer has
++// no achievements.
++std::optional<Rules> Parse(const std::string& answer);
++
++// Writes the file and returns its path, or an empty string if that failed.
++std::string Save(const Rules& rules);
++
++std::string GetFolder();
++// Without what Windows doesn't allow in file names
++std::string GetFileName(const Rules& rules);
++}  // namespace AchievementRules
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index d776142..7062447 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -1,6 +1,8 @@
+ add_library(core
+   AchievementManager.cpp
+   AchievementManager.h
++  AchievementRules.cpp
++  AchievementRules.h
+   ActionReplay.cpp
+   ActionReplay.h
+   ARDecrypt.cpp
+diff --git a/Source/Core/DolphinQt/Achievements/AchievementProgressWidget.cpp b/Source/Core/DolphinQt/Achievements/AchievementProgressWidget.cpp
+index 282e19b..b10889e 100644
+--- a/Source/Core/DolphinQt/Achievements/AchievementProgressWidget.cpp
++++ b/Source/Core/DolphinQt/Achievements/AchievementProgressWidget.cpp
+@@ -4,17 +4,22 @@
+ #ifdef USE_RETRO_ACHIEVEMENTS
+ #include "DolphinQt/Achievements/AchievementProgressWidget.h"
+ 
++#include <QDesktopServices>
++#include <QFileInfo>
+ #include <QGroupBox>
+ #include <QLabel>
+ #include <QLineEdit>
+ #include <QProgressBar>
++#include <QPushButton>
+ #include <QString>
++#include <QUrl>
+ #include <QVBoxLayout>
+ 
+ #include "Core/AchievementManager.h"
+ 
+ #include "DolphinQt/Achievements/AchievementBox.h"
+ #include "DolphinQt/QtUtils/ClearLayoutRecursively.h"
++#include "DolphinQt/QtUtils/ModalMessageBox.h"
+ 
+ AchievementProgressWidget::AchievementProgressWidget(QWidget* parent) : QWidget(parent)
+ {
+@@ -26,10 +31,32 @@ AchievementProgressWidget::AchievementProgressWidget(QWidget* parent) : QWidget(
+   auto* layout = new QVBoxLayout;
+   layout->setContentsMargins(0, 0, 0, 0);
+   layout->setAlignment(Qt::AlignTop);
++  auto* const export_button = new QPushButton(tr("Export Achievement Rules"));
++  export_button->setToolTip(
++      tr("Saves what each achievement and leaderboard of this game checks as a file, and opens its "
++         "folder. This doesn't unlock or change anything."));
++  connect(export_button, &QPushButton::clicked, this, &AchievementProgressWidget::ExportRules);
++  layout->addWidget(export_button, 0, Qt::AlignLeft);
+   layout->addWidget(m_common_box);
+   setLayout(layout);
+ }
+ 
++void AchievementProgressWidget::ExportRules()
++{
++  std::string error;
++  const std::string path = AchievementManager::GetInstance().ExportRules(&error);
++  if (path.empty())
++  {
++    ModalMessageBox::warning(this, tr("Export Achievement Rules"), QString::fromStdString(error));
++    return;
++  }
++
++  const QFileInfo file(QString::fromStdString(path));
++  ModalMessageBox::information(this, tr("Export Achievement Rules"),
++                               tr("Saved \"%1\".").arg(file.fileName()));
++  QDesktopServices::openUrl(QUrl::fromLocalFile(file.absolutePath()));
++}
++
+ void AchievementProgressWidget::UpdateData(bool clean_all)
+ {
+   if (clean_all)
+diff --git a/Source/Core/DolphinQt/Achievements/AchievementProgressWidget.h b/Source/Core/DolphinQt/Achievements/AchievementProgressWidget.h
+index 9aa2f8c..5be3d8b 100644
+--- a/Source/Core/DolphinQt/Achievements/AchievementProgressWidget.h
++++ b/Source/Core/DolphinQt/Achievements/AchievementProgressWidget.h
+@@ -27,6 +27,8 @@ public:
+   void UpdateData(const std::set<AchievementManager::AchievementId>& update_ids);
+ 
+ private:
++  void ExportRules();
++
+   QGroupBox* m_common_box;
+   QVBoxLayout* m_common_layout;
+   std::map<AchievementManager::AchievementId, std::shared_ptr<AchievementBox>> m_achievement_boxes;
+diff --git a/Source/Core/DolphinQt/Achievements/AchievementsWindow.cpp b/Source/Core/DolphinQt/Achievements/AchievementsWindow.cpp
+index 2b38afd..3c5af6b 100644
+--- a/Source/Core/DolphinQt/Achievements/AchievementsWindow.cpp
++++ b/Source/Core/DolphinQt/Achievements/AchievementsWindow.cpp
+@@ -48,6 +48,7 @@ AchievementsWindow {
+   background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1C6BA9, stop:1 #114A7F);
+ }
+ AchievementsWindow QScrollArea, AchievementsWindow QTabWidget::pane { background: transparent; border: none; }
++QMessageBox { background: #17598F; }
+ QLabel, QCheckBox, QRadioButton { color: #FFFFFF; background: transparent; }
+ QLabel:disabled, QCheckBox:disabled { color: #8DB9DA; }
+ QGroupBox {
+diff --git a/Source/Core/VideoCommon/QuickMenu.cpp b/Source/Core/VideoCommon/QuickMenu.cpp
+index 6fc52f8..5bf90ab 100644
+--- a/Source/Core/VideoCommon/QuickMenu.cpp
++++ b/Source/Core/VideoCommon/QuickMenu.cpp
+@@ -426,6 +426,16 @@ std::vector<Row> CreateMainPage()
+     const auto& sets = s_achievements.list->sets;
+     return sets.empty() ? ">" : fmt::format("{} / {}  >", sets[0].unlocked, sets[0].total);
+   };
++  if (!s_achievements.list->sets.empty())
++  {
++    rows.push_back({.label = "Export Achievement Rules", .confirm = [] {
++                      std::string error;
++                      const std::string path =
++                          AchievementManager::GetInstance().ExportRules(&error);
++                      s_notice = path.empty() ? error : "Saved in the Achievement Rules folder";
++                      return Action::None;
++                    }});
++  }
+ #endif  // USE_RETRO_ACHIEVEMENTS
+   rows.push_back(ActionRow("Take Screenshot", Action::TakeScreenshot));
+   rows.push_back(ActionRow("Toggle Fullscreen", Action::ToggleFullscreen));
+diff --git a/Source/UnitTests/Core/AchievementRulesTest.cpp b/Source/UnitTests/Core/AchievementRulesTest.cpp
+new file mode 100644
+index 0000000..cb79f42
+--- /dev/null
++++ b/Source/UnitTests/Core/AchievementRulesTest.cpp
+@@ -0,0 +1,71 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <string>
++
++#include <gtest/gtest.h>
++#include <picojson.h>
++
++#include "Core/AchievementRules.h"
++
++static const std::string ACHIEVEMENT =
++    R"({"ID":7,"Title":"The \"Gems\"","Description":"8/8 gems","Points":5,"Type":null,"Flags":3,)"
++    R"("MemAddr":"0xH00f35c=0_d0xH000010=24","Modified":1700000000,"Author":"someone"})";
++
++TEST(AchievementRules, KnowsTheRequest)
++{
++  EXPECT_TRUE(AchievementRules::IsRulesRequest("r=achievementsets&u=me&t=secret&m=abc"));
++  EXPECT_TRUE(AchievementRules::IsRulesRequest("r=patch&u=me&t=secret&g=1"));
++  EXPECT_FALSE(AchievementRules::IsRulesRequest("r=login2&u=me&p=secret"));
++  EXPECT_FALSE(AchievementRules::IsRulesRequest(""));
++}
++
++TEST(AchievementRules, KeepsTheConditionsOfEverySetAndNothingElse)
++{
++  const auto rules = AchievementRules::Parse(
++      R"({"Success":true,"User":"me","Token":"secret","GameId":355,"Title":"Castle: Quest?",)"
++      R"("ConsoleId":16,"Sets":[{"AchievementSetId":1,"Title":null,"Achievements":[)" +
++      ACHIEVEMENT + "," + ACHIEVEMENT +
++      R"(],"Leaderboards":[{"ID":2,"Title":"Fast","Mem":"STA:0=1","Token":"secret"}]},)"
++      R"({"AchievementSetId":2,"Title":"Bonus","Achievements":[)" +
++      ACHIEVEMENT + R"(]},{"AchievementSetId":3,"Title":"Empty","Achievements":[]}]})");
++  ASSERT_TRUE(rules.has_value());
++  EXPECT_EQ(rules->game_id, 355u);
++  EXPECT_EQ(AchievementRules::GetFileName(*rules), "Castle Quest.json");
++  EXPECT_EQ(rules->text.find("secret"), std::string::npos);
++  EXPECT_EQ(rules->text.find("someone"), std::string::npos);
++
++  picojson::value json;
++  ASSERT_EQ(picojson::parse(json, rules->text), "");
++  EXPECT_EQ(json.get("GameId").get<double>(), 355);
++  const auto& sets = json.get("Sets").get<picojson::array>();
++  ASSERT_EQ(sets.size(), 2u);
++  const auto& achievements = sets[0].get("Achievements").get<picojson::array>();
++  ASSERT_EQ(achievements.size(), 2u);
++  EXPECT_EQ(achievements[0].get("Title").get<std::string>(), "The \"Gems\"");
++  EXPECT_EQ(achievements[0].get("Description").get<std::string>(), "8/8 gems");
++  EXPECT_EQ(achievements[0].get("Modified").get<double>(), 1700000000);
++  EXPECT_TRUE(achievements[0].get("Type").is<picojson::null>());
++  EXPECT_EQ(achievements[0].get("MemAddr").get<std::string>(), "0xH00f35c=0_d0xH000010=24");
++  EXPECT_EQ(sets[0].get("Leaderboards").get(0).get("Mem").get<std::string>(), "STA:0=1");
++  EXPECT_TRUE(sets[1].get("Leaderboards").get<picojson::array>().empty());
++}
++
++TEST(AchievementRules, ReadsTheOlderAnswer)
++{
++  const auto rules = AchievementRules::Parse(
++      R"({"Success":true,"PatchData":{"ID":355,"Title":"...","Achievements":[)" + ACHIEVEMENT +
++      "]}}");
++  ASSERT_TRUE(rules.has_value());
++  EXPECT_EQ(rules->game_id, 355u);
++  EXPECT_EQ(AchievementRules::GetFileName(*rules), "Game 355.json");
++}
++
++TEST(AchievementRules, NothingWithoutAchievements)
++{
++  EXPECT_FALSE(AchievementRules::Parse(R"({"Success":false,"Error":"Unknown game"})"));
++  EXPECT_FALSE(AchievementRules::Parse(R"({"Success":true,"Sets":[{"Achievements":[]}]})"));
++  EXPECT_FALSE(AchievementRules::Parse(R"({"PatchData":null})"));
++  EXPECT_FALSE(AchievementRules::Parse("<html>"));
++  EXPECT_FALSE(AchievementRules::Parse(""));
++}
+diff --git a/Source/UnitTests/Core/CMakeLists.txt b/Source/UnitTests/Core/CMakeLists.txt
+index 285eeb9..1cd3102 100644
+--- a/Source/UnitTests/Core/CMakeLists.txt
++++ b/Source/UnitTests/Core/CMakeLists.txt
+@@ -3,6 +3,7 @@ add_dolphin_test(PageFaultTest PageFaultTest.cpp)
+ add_dolphin_test(CoreTimingTest CoreTimingTest.cpp)
+ add_dolphin_test(NetPlayTest NetPlayTest.cpp)
+ add_dolphin_test(PatchAllowlistTest PatchAllowlistTest.cpp)
++add_dolphin_test(AchievementRulesTest AchievementRulesTest.cpp)
+ add_dolphin_test(CheatFileTest CheatFileTest.cpp)
+ add_dolphin_test(StateSlotsTest StateSlotsTest.cpp)
+ add_dolphin_test(SoundFileTest SoundFileTest.cpp)
+-- 
+2.43.0
+
