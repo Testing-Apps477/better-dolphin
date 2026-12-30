@@ -1,4 +1,4 @@
-From da55b5dace87d17332ddd3172b905107dfbad52e Mon Sep 17 00:00:00 2001
+From 9c7c8c5983eb8cc82c0924c2a9c24ba0e5d51a19 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Tue, 29 Dec 2026 23:53:28 +0000
 Subject: [PATCH] Achievements: Export what the achievements of a game check
@@ -16,10 +16,11 @@ into the file.
  Source/Core/Core/CMakeLists.txt               |   2 +
  .../AchievementProgressWidget.cpp             |  27 +++
  .../Achievements/AchievementProgressWidget.h  |   2 +
+ .../Achievements/AchievementsWindow.cpp       |   1 +
  Source/Core/VideoCommon/QuickMenu.cpp         |  14 ++
  .../UnitTests/Core/AchievementRulesTest.cpp   |  71 ++++++++
  Source/UnitTests/Core/CMakeLists.txt          |   1 +
- 10 files changed, 362 insertions(+)
+ 11 files changed, 363 insertions(+)
  create mode 100644 Source/Core/Core/AchievementRules.cpp
  create mode 100644 Source/Core/Core/AchievementRules.h
  create mode 100644 Source/UnitTests/Core/AchievementRulesTest.cpp
@@ -417,6 +418,18 @@ index 9aa2f8c..5be3d8b 100644
    QGroupBox* m_common_box;
    QVBoxLayout* m_common_layout;
    std::map<AchievementManager::AchievementId, std::shared_ptr<AchievementBox>> m_achievement_boxes;
+diff --git a/Source/Core/DolphinQt/Achievements/AchievementsWindow.cpp b/Source/Core/DolphinQt/Achievements/AchievementsWindow.cpp
+index 2b38afd..3c5af6b 100644
+--- a/Source/Core/DolphinQt/Achievements/AchievementsWindow.cpp
++++ b/Source/Core/DolphinQt/Achievements/AchievementsWindow.cpp
+@@ -48,6 +48,7 @@ AchievementsWindow {
+   background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1C6BA9, stop:1 #114A7F);
+ }
+ AchievementsWindow QScrollArea, AchievementsWindow QTabWidget::pane { background: transparent; border: none; }
++QMessageBox { background: #17598F; }
+ QLabel, QCheckBox, QRadioButton { color: #FFFFFF; background: transparent; }
+ QLabel:disabled, QCheckBox:disabled { color: #8DB9DA; }
+ QGroupBox {
 diff --git a/Source/Core/VideoCommon/QuickMenu.cpp b/Source/Core/VideoCommon/QuickMenu.cpp
 index 6fc52f8..9c60f7d 100644
 --- a/Source/Core/VideoCommon/QuickMenu.cpp
